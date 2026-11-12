@@ -10,7 +10,12 @@ RewriteCond %{HTTP_USER_AGENT}  ^.*KnowMyPatient.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^.*curl.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^.*SaabDrive.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^.*example.com.*$ [or]
+RewriteCond %{HTTP_USER_AGENT}  ^.*Filodos.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^-?$ [or]
 RewriteCond %{HTTP_REFERER}     ^.*pikmin-map.pixelpirate.fr.*$
 RewriteRule . - [R=403,L]
+
+RewriteCond %{REQUEST_FILENAME} wibble [or]
+RewriteCond %{HTTP_REFERER}     ^.*overpass.atownsend.org.uk.*$
+RewriteRule . /pleasecontact.html [L]
 

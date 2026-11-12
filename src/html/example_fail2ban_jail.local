@@ -1,0 +1,8 @@
+[apache-ssl]
+enabled = true
+port = https
+filter = apache-ssl
+logpath = /var/log/apache2/access.log
+maxretry = 5
+findtime = 600
+bantime = 3600
