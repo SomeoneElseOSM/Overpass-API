@@ -1,0 +1,24 @@
+# -----------------------------------------------------------------------------
+# Certificate renewal
+# Now uses certbot, and renewal is quiet on all days except Saturday.
+#
+# Currently commented out (current "Not After  Sat, 24 Oct 2026 09:15:48 GMT")
+# as it's a backup server, but that cert won't renew as overpass points to h35
+# -----------------------------------------------------------------------------
+#0 0,12 *   *   0-5     /opt/certbot/bin/python -c 'import random; import time; time.sleep(random.random() * 3600)' && sudo certbot renew -q
+#0 0,12 *   *   6     /opt/certbot/bin/python -c 'import random; import time; time.sleep(random.random() * 3600)' && sudo certbot renew
+#
+# -----------------------------------------------------------------------------
+# Certbot upgrade on Friday, the day before the verbose cert renewal:
+# -----------------------------------------------------------------------------
+#34 23 *   *   5     /opt/certbot/bin/pip install --upgrade certbot certbot-apache
+#
+# -----------------------------------------------------------------------------
+# List the top 10 most active user agents getting an http 200, in popularity order
+# This excludes explicitly blocked ones (403), misconfigured requests (404),
+# too busy because some scrote is monopolising the server (408, 504)
+# -----------------------------------------------------------------------------
+#51 23 *   *   *    grep " 200 "  /var/log/apache2/access.log | grep -iv munin | awk -F\" '{print $6}' | sort | uniq -c | sort -n -r | head
+#
+#53 23 *   *   *    cat /var/log/apache2/access.log | grep -iv munin | awk -F\" '{print $3}' | sed "s/^ *//"  | sed "s/ .*//" | sort | uniq -c | sort -n -r | head 
+#

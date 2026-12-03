@@ -12,6 +12,7 @@ RewriteCond %{HTTP_USER_AGENT}  ^.*SaabDrive.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^.*example.com.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^.*Filodos.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^.*osm-pt-geojson.*$ [or]
+RewriteCond %{HTTP_USER_AGENT}  ^.*JarvisLocalMerchantCRM.*$ [or]
 RewriteCond %{HTTP_USER_AGENT}  ^-?$ [or]
 RewriteCond %{HTTP_REFERER}     ^.*pikmin-map.pixelpirate.fr.*$
 RewriteRule . - [R=403,L]
