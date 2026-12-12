@@ -44,3 +44,12 @@ Disallow: /
 
 User-agent: DeepResearchAssistant
 Disallow: /
+
+User-agent: AxiomaIntelligence-SiteScreening
+Disallow: /
+
+User-agent: HAI-Evaluation-Web
+Disallow: /
+
+User-agent: MothershipHunter
+Disallow: /
