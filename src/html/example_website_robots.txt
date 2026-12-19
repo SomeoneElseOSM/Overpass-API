@@ -53,3 +53,18 @@ Disallow: /
 
 User-agent: MothershipHunter
 Disallow: /
+
+User-agent: ticketmenow
+Disallow: /
+
+User-agent: RidgelineTrailMap
+Disallow: /
+
+User-agent: KestrelBankApp
+Disallow: /
+
+User-agent: Stepz
+Disallow: /
+
+User-agent: 7Check
+Disallow: /
