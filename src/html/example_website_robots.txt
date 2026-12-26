@@ -68,3 +68,6 @@ Disallow: /
 
 User-agent: 7Check
 Disallow: /
+
+User-agent: MistralAI-User
+Disallow: /
