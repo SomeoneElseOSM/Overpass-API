@@ -1,21 +1,42 @@
 #!/usr/bin/env bash
+
+# Copyright 2026 Kai Johnson
 #
-# Entrypoint script for containers
+# This file is part of Overpass_API.
 #
+# Overpass_API is free software: you can redistribute it and/or modify
+# it under the terms of the GNU Affero General Public License as
+# published by the Free Software Foundation, either version 3 of the
+# License, or (at your option) any later version.
+#
+# Overpass_API is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with Overpass_API. If not, see <https://www.gnu.org/licenses/>.
+
+# ============================================================================
+# Script: entrypoint.sh
+# Purpose: Entrypoint script for containers.
+# ============================================================================
 
 GO_ZOMBIE=false
 
 EXEC_DIR="$(dirname "$(realpath "$0")")"
 
-message()
-{
+message() {
   echo "$(date -u '+%F %T'): $1"
+}
+
+error() {
+  echo "$(date -u '+%F %T'): ERROR: $1" >&2
 }
 
 # Validate an IP address or CIDR netblock with the same library (Net::CIDR) that
 # munin-node uses to enforce its access-control list.
-munin_valid_cidr()
-{
+munin_valid_cidr() {
   perl -MNet::CIDR=cidrvalidate -e 'exit(defined cidrvalidate($ARGV[0]) ? 0 : 1)' "$1"
 }
 
@@ -37,7 +58,7 @@ fi
 FCGIWRAP_WORKERS=${FCGIWRAP_WORKERS:-$(( CPU_COUNT + 1 ))}
 
 if [[ ! "$FCGIWRAP_WORKERS" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: FCGIWRAP_WORKERS must be a positive integer, got: '$FCGIWRAP_WORKERS'"
+  error "FCGIWRAP_WORKERS must be a positive integer, got: '$FCGIWRAP_WORKERS'"
   exit 1
 fi
 
@@ -46,7 +67,7 @@ export FCGIWRAP_WORKERS
 NGINX_FASTCGI_TIMEOUT=${NGINX_FASTCGI_TIMEOUT:-300}
 
 if [[ ! "$NGINX_FASTCGI_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: NGINX_FASTCGI_TIMEOUT must be a positive integer, got: '$NGINX_FASTCGI_TIMEOUT'"
+  error "NGINX_FASTCGI_TIMEOUT must be a positive integer, got: '$NGINX_FASTCGI_TIMEOUT'"
   exit 1
 fi
 
@@ -54,8 +75,8 @@ export NGINX_FASTCGI_TIMEOUT
 
 NGINX_CONNECTION_QUEUE=${NGINX_CONNECTION_QUEUE:-$(( CPU_COUNT * 7 - 1 ))}
 
-if [[ ! "$NGINX_CONNECTION_QUEUE" =~ ^[0-9]+$ ]]; then
-  message "ERROR: NGINX_CONNECTION_QUEUE must be a non-negative integer, got: '$NGINX_CONNECTION_QUEUE'"
+if [[ ! "$NGINX_CONNECTION_QUEUE" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  error "NGINX_CONNECTION_QUEUE must be a non-negative integer, got: '$NGINX_CONNECTION_QUEUE'"
   exit 1
 fi
 
@@ -64,7 +85,7 @@ export NGINX_MAX_CONN
 
 if [[ -n "${NGINX_CLIENT_CONN_LIMIT:-}" ]]; then
   if [[ ! "$NGINX_CLIENT_CONN_LIMIT" =~ ^[1-9][0-9]*$ ]]; then
-    message "ERROR: NGINX_CLIENT_CONN_LIMIT must be a positive integer, got: '$NGINX_CLIENT_CONN_LIMIT'"
+    error "NGINX_CLIENT_CONN_LIMIT must be a positive integer, got: '$NGINX_CLIENT_CONN_LIMIT'"
     exit 1
   fi
   NGINX_LIMIT_CONN_ZONE="limit_conn_zone \$binary_remote_addr zone=client_conn:10m;"
@@ -77,17 +98,17 @@ export NGINX_LIMIT_CONN_ZONE NGINX_LIMIT_CONN_CLIENT
 
 if [[ -n "${NGINX_CLIENT_REQ_RATE:-}" ]]; then
   if [[ ! "$NGINX_CLIENT_REQ_RATE" =~ ^[1-9][0-9]*r/[sm]$ ]]; then
-    message "ERROR: NGINX_CLIENT_REQ_RATE must be a rate like 10r/s or 30r/m, got: '$NGINX_CLIENT_REQ_RATE'"
+    error "NGINX_CLIENT_REQ_RATE must be a rate like 10r/s or 30r/m, got: '$NGINX_CLIENT_REQ_RATE'"
     exit 1
   fi
   NGINX_CLIENT_REQ_BURST=${NGINX_CLIENT_REQ_BURST:-0}
-  if [[ ! "$NGINX_CLIENT_REQ_BURST" =~ ^[0-9]+$ ]]; then
-    message "ERROR: NGINX_CLIENT_REQ_BURST must be a non-negative integer, got: '$NGINX_CLIENT_REQ_BURST'"
+  if [[ ! "$NGINX_CLIENT_REQ_BURST" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    error "NGINX_CLIENT_REQ_BURST must be a non-negative integer, got: '$NGINX_CLIENT_REQ_BURST'"
     exit 1
   fi
   NGINX_CLIENT_REQ_DELAY=${NGINX_CLIENT_REQ_DELAY:-$NGINX_CLIENT_REQ_BURST}
-  if [[ ! "$NGINX_CLIENT_REQ_DELAY" =~ ^[0-9]+$ ]]; then
-    message "ERROR: NGINX_CLIENT_REQ_DELAY must be a non-negative integer, got: '$NGINX_CLIENT_REQ_DELAY'"
+  if [[ ! "$NGINX_CLIENT_REQ_DELAY" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    error "NGINX_CLIENT_REQ_DELAY must be a non-negative integer, got: '$NGINX_CLIENT_REQ_DELAY'"
     exit 1
   fi
   NGINX_LIMIT_REQ_ZONE="limit_req_zone \$binary_remote_addr zone=client_req:10m rate=${NGINX_CLIENT_REQ_RATE};"
@@ -103,6 +124,18 @@ if [[ -z "${DISPATCHER_BASE_SPACE:-}" ]]; then
   export DISPATCHER_BASE_SPACE
 fi
 
+if [[ -z "${OVERPASS_DB_DIR:-}" ]]; then
+  error "OVERPASS_DB_DIR must be set"
+  exit 1
+fi
+
+if [[ ! -d "$OVERPASS_DB_DIR" ]]; then
+  error "OVERPASS_DB_DIR is not a directory, got: '$OVERPASS_DB_DIR'"
+  exit 1
+fi
+
+OVERPASS_DB_DIR="$(realpath "$OVERPASS_DB_DIR")"
+
 # Munin monitoring is opt-in: the node starts only when the operator names who
 # may poll it via MUNIN_NODE_CIDR_ALLOW. An empty allow-list leaves it stopped.
 MUNIN_NODE_CIDR_ALLOW=${MUNIN_NODE_CIDR_ALLOW:-}
@@ -110,20 +143,20 @@ MUNIN_NODE_CIDR_DENY=${MUNIN_NODE_CIDR_DENY:-}
 
 if [[ -n "$MUNIN_NODE_CIDR_ALLOW" ]]; then
   MUNIN_NODE_LOG_LEVEL=${MUNIN_NODE_LOG_LEVEL:-4}
-  if [[ ! "$MUNIN_NODE_LOG_LEVEL" =~ ^[0-9]+$ ]]; then
-    message "ERROR: MUNIN_NODE_LOG_LEVEL must be a non-negative integer, got: '$MUNIN_NODE_LOG_LEVEL'"
+  if [[ ! "$MUNIN_NODE_LOG_LEVEL" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    error "MUNIN_NODE_LOG_LEVEL must be a non-negative integer, got: '$MUNIN_NODE_LOG_LEVEL'"
     exit 1
   fi
 
   MUNIN_NODE_PORT=${MUNIN_NODE_PORT:-4949}
   if [[ ! "$MUNIN_NODE_PORT" =~ ^[1-9][0-9]*$ ]]; then
-    message "ERROR: MUNIN_NODE_PORT must be a positive integer, got: '$MUNIN_NODE_PORT'"
+    error "MUNIN_NODE_PORT must be a positive integer, got: '$MUNIN_NODE_PORT'"
     exit 1
   fi
 
   MUNIN_NODE_HOST_NAME=${MUNIN_NODE_HOST_NAME:-$HOSTNAME}
   if [[ ! "$MUNIN_NODE_HOST_NAME" =~ ^[A-Za-z0-9]([A-Za-z0-9._-]*[A-Za-z0-9])?$ ]]; then
-    message "ERROR: MUNIN_NODE_HOST_NAME must be a hostname or FQDN, got: '$MUNIN_NODE_HOST_NAME'"
+    error "MUNIN_NODE_HOST_NAME must be a hostname or FQDN, got: '$MUNIN_NODE_HOST_NAME'"
     exit 1
   fi
 
@@ -131,7 +164,7 @@ if [[ -n "$MUNIN_NODE_CIDR_ALLOW" ]]; then
   MUNIN_NODE_HOST=${MUNIN_NODE_HOST:-0.0.0.0}
   if [[ "$MUNIN_NODE_HOST" == *[[:space:]]* || "$MUNIN_NODE_HOST" == *:* \
         || "$MUNIN_NODE_HOST" == */* ]] || ! munin_valid_cidr "$MUNIN_NODE_HOST"; then
-    message "ERROR: MUNIN_NODE_HOST must be a single IPv4 address, got: '$MUNIN_NODE_HOST'"
+    error "MUNIN_NODE_HOST must be a single IPv4 address, got: '$MUNIN_NODE_HOST'"
     exit 1
   fi
 
@@ -140,7 +173,7 @@ if [[ -n "$MUNIN_NODE_CIDR_ALLOW" ]]; then
   read -ra MUNIN_ALLOW_CIDRS <<< "$MUNIN_NODE_CIDR_ALLOW"
   for cidr in "${MUNIN_ALLOW_CIDRS[@]}"; do
     if ! munin_valid_cidr "$cidr"; then
-      message "ERROR: MUNIN_NODE_CIDR_ALLOW entries must be CIDR netblocks, got: '$cidr'"
+      error "MUNIN_NODE_CIDR_ALLOW entries must be CIDR netblocks, got: '$cidr'"
       exit 1
     fi
   done
@@ -148,7 +181,7 @@ if [[ -n "$MUNIN_NODE_CIDR_ALLOW" ]]; then
   read -ra MUNIN_DENY_CIDRS <<< "$MUNIN_NODE_CIDR_DENY"
   for cidr in "${MUNIN_DENY_CIDRS[@]}"; do
     if ! munin_valid_cidr "$cidr"; then
-      message "ERROR: MUNIN_NODE_CIDR_DENY entries must be CIDR netblocks, got: '$cidr'"
+      error "MUNIN_NODE_CIDR_DENY entries must be CIDR netblocks, got: '$cidr'"
       exit 1
     fi
   done
@@ -169,8 +202,7 @@ fi
 # SIGNAL HANDLER
 # ============================================================================
 
-shutdown()
-{
+shutdown() {
   local EXIT_CODE="$1"
   local EXIT_REASON="$2"
   message "$EXIT_REASON, shutting down..."
@@ -212,7 +244,7 @@ shutdown()
   FCGI_PID=
 
   message "Shutdown complete"
-  if $GO_ZOMBIE; then
+  if [[ "$GO_ZOMBIE" == "true" ]]; then
     GO_ZOMBIE=false
     while true; do
       sleep 60 &
@@ -254,6 +286,7 @@ FCGI_PID=$!
 echo "$FCGI_PID" > /opt/overpass/run/fcgiwrap.pid
 
 # Render nginx config from template
+# shellcheck disable=SC2016 # envsubst expands the variable names itself.
 envsubst '${FCGIWRAP_WORKERS} ${NGINX_FASTCGI_TIMEOUT} ${NGINX_MAX_CONN} ${NGINX_LIMIT_CONN_ZONE} ${NGINX_LIMIT_CONN_CLIENT} ${NGINX_LIMIT_REQ_ZONE} ${NGINX_LIMIT_REQ_CLIENT}' < /etc/nginx/nginx.conf.template > /etc/nginx/nginx.conf
 
 # Start nginx
@@ -269,6 +302,7 @@ OSM3S_PID="$!"
 # Start munin-node if monitoring is enabled (not load-bearing for serving)
 if [[ -n "$MUNIN_NODE_CIDR_ALLOW" ]]; then
   message "Starting munin-node"
+  # shellcheck disable=SC2016 # envsubst expands the variable names itself.
   envsubst '${MUNIN_NODE_LOG_LEVEL} ${MUNIN_NODE_HOST_NAME} ${MUNIN_NODE_ACL} ${MUNIN_NODE_HOST} ${MUNIN_NODE_PORT}' \
     < /etc/munin/munin-node.conf.template > /etc/munin/munin-node.conf
   munin-node --config /etc/munin/munin-node.conf >> "$OVERPASS_LOG_DIR/munin-node.out" 2>&1 &
@@ -292,4 +326,5 @@ while true; do
   esac
 done
 
-shutdown "$EXIT_CODE" "$EXITED_CHILD exited unexpectedly with code $EXIT_CODE"
+error "$EXITED_CHILD exited unexpectedly with code $EXIT_CODE"
+shutdown "$EXIT_CODE" "$EXITED_CHILD exited"

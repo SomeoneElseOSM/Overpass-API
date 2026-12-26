@@ -23,9 +23,8 @@
 # Purpose: Downloads and applies OSM change files in a single process
 # ============================================================================
 
-usage()
-{
-  cat << EOF
+usage() {
+  cat >&2 << EOF
 Usage: $0 diff_url
 
   diff_url     Replication source URL
@@ -57,7 +56,7 @@ if [[ -z "$1" ]]; then
 fi
 
 if [[ -n "$2" ]]; then
-  echo "ERROR: Too many arguments"
+  echo "ERROR: Too many arguments" >&2
   usage
   exit 1
 fi
@@ -89,6 +88,7 @@ APPLY_MAX_RETRIES=${APPLY_OSC_APPLY_MAX_RETRIES:-5}
 
 # Network state tracking
 SOURCE_VERIFIED=false
+LATEST_AVAILABLE_ID=   # Result of get_latest_available_id
 
 # Timestamp tracking
 LAST_UPDATE_TIME=
@@ -100,21 +100,21 @@ CHILD_PID=
 EXEC_DIR="$(dirname "$(realpath "$0")")"
 
 # Get database directory
-DB_DIR=$("$EXEC_DIR/dispatcher" --show-dir)
+DB_DIR=$("$EXEC_DIR/dispatcher" --show-dir) || { echo "ERROR: dispatcher --show-dir failed" >&2; exit 1; }
 DB_DIR="$(realpath "$DB_DIR")"
 
 if [[ ! -d "$DB_DIR" ]]; then
-  echo "ERROR: Database directory '$DB_DIR' does not exist"
+  echo "ERROR: Database directory '$DB_DIR' does not exist" >&2
   exit 1
 fi
 
 if [[ ! -f "$DB_DIR/replicate_id" || ! -s "$DB_DIR/replicate_id" ]]; then
-  echo "ERROR: $DB_DIR/replicate_id is not a regular file or is empty"
+  echo "ERROR: $DB_DIR/replicate_id is not a regular file or is empty" >&2
   exit 1
 fi
 
 if ! touch "$DB_DIR/replicate_id"; then
-  echo "ERROR: $DB_DIR/replicate_id is not writeable"
+  echo "ERROR: $DB_DIR/replicate_id is not writeable" >&2
   exit 1
 fi
 
@@ -126,7 +126,7 @@ LOG_FILE="$DB_DIR/fetch_osc_and_apply.log"
 
 # PID file
 PID_FILE="$DB_DIR/apply_osc.pid"
-echo "$$" > "$PID_FILE" || { echo "ERROR: Unable to write PID file: $PID_FILE"; exit 1; }
+echo "$$" > "$PID_FILE" || { echo "ERROR: Unable to write PID file: $PID_FILE" >&2; exit 1; }
 
 # Temp directories for this session
 TEMP_SOURCE_DIR=
@@ -136,8 +136,7 @@ TEMP_TARGET_DIR=
 # CLEANUP
 # ============================================================================
 
-cleanup_temp_dirs()
-{
+cleanup_temp_dirs() {
   if [[ -n "$TEMP_TARGET_DIR" && -d "$TEMP_TARGET_DIR" ]]; then
     rm -f "$TEMP_TARGET_DIR"/*
     rmdir "$TEMP_TARGET_DIR" 2>/dev/null || true
@@ -150,8 +149,7 @@ cleanup_temp_dirs()
   TEMP_TARGET_DIR=
 }
 
-die()
-{
+die() {
   cleanup_temp_dirs
   rm -f "$PID_FILE" 2>/dev/null || true
   exit "$1"
@@ -161,22 +159,17 @@ die()
 # LOGGING
 # ============================================================================
 
-IN_TERMINAL="false"
-[ -t 1 ] && IN_TERMINAL="true"
-
-log_message()
-{
-  if [[ "$IN_TERMINAL" == "true" ]]; then
+log_message() {
+  if [[ -t 1 ]]; then
     echo "$(date -u '+%F %T'): $1" | tee -a "$LOG_FILE"
   else
     echo "$(date -u '+%F %T'): $1" >> "$LOG_FILE"
   fi
 }
 
-log_error()
-{
-  if [[ "$IN_TERMINAL" == "true" ]]; then
-    echo "$(date -u '+%F %T'): ERROR: $1" | tee -a "$LOG_FILE"
+log_error() {
+  if [[ -t 2 ]]; then
+    echo "$(date -u '+%F %T'): ERROR: $1" | tee -a "$LOG_FILE" >&2
   else
     echo "$(date -u '+%F %T'): ERROR: $1" >> "$LOG_FILE"
   fi
@@ -186,60 +179,59 @@ log_error()
 # CONFIGURATION VALIDATION
 # ============================================================================
 
-verify_globals()
-{
+verify_globals() {
   if [[ ! "$UPDATE_FREQUENCY" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid OVERPASS_UPDATE_FREQUENCY: $UPDATE_FREQUENCY"
+    log_error "OVERPASS_UPDATE_FREQUENCY must be a positive integer, got: '$UPDATE_FREQUENCY'"
     die 1
   fi
 
-  if [[ ! "$UPDATE_TRIM" =~ ^-?[0-9]+$ ]]; then
-    log_error "Invalid FETCH_OSC_UPDATE_TRIM: $UPDATE_TRIM"
+  if [[ ! "$UPDATE_TRIM" =~ ^-?(0|[1-9][0-9]*)$ ]]; then
+    log_error "FETCH_OSC_UPDATE_TRIM must be an integer, got: '$UPDATE_TRIM'"
     die 1
   fi
 
   if [[ ! "$MAX_BATCH_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid FETCH_OSC_MAX_BATCH_SIZE: $MAX_BATCH_COUNT"
+    log_error "FETCH_OSC_MAX_BATCH_SIZE must be a positive integer, got: '$MAX_BATCH_COUNT'"
     die 1
   fi
 
   if [[ ! "$MAX_BATCH_MB" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid APPLY_OSC_MAX_BATCH_MB: $MAX_BATCH_MB"
+    log_error "APPLY_OSC_MAX_BATCH_MB must be a positive integer, got: '$MAX_BATCH_MB'"
     die 1
   fi
 
   if [[ ! "$CURL_CONNECT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid FETCH_OSC_CONNECT_TIMEOUT: $CURL_CONNECT_TIMEOUT"
+    log_error "FETCH_OSC_CONNECT_TIMEOUT must be a positive integer, got: '$CURL_CONNECT_TIMEOUT'"
     die 1
   fi
 
   if [[ ! "$CURL_KEEPALIVE_TIME" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid FETCH_OSC_KEEPALIVE_TIME: $CURL_KEEPALIVE_TIME"
+    log_error "FETCH_OSC_KEEPALIVE_TIME must be a positive integer, got: '$CURL_KEEPALIVE_TIME'"
     die 1
   fi
 
-  if [[ ! "$CURL_MAX_RETRIES" =~ ^[0-9]+$ ]]; then
-    log_error "Invalid FETCH_OSC_MAX_RETRIES: $CURL_MAX_RETRIES"
+  if [[ ! "$CURL_MAX_RETRIES" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    log_error "FETCH_OSC_MAX_RETRIES must be a non-negative integer, got: '$CURL_MAX_RETRIES'"
     die 1
   fi
 
   if [[ ! "$CURL_RETRY_DELAY" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid FETCH_OSC_RETRY_DELAY: $CURL_RETRY_DELAY"
+    log_error "FETCH_OSC_RETRY_DELAY must be a positive integer, got: '$CURL_RETRY_DELAY'"
     die 1
   fi
 
-  if [[ ! "$CURL_SPEED_LIMIT" =~ ^[0-9]+$ ]]; then
-    log_error "Invalid FETCH_OSC_SPEED_LIMIT: $CURL_SPEED_LIMIT"
+  if [[ ! "$CURL_SPEED_LIMIT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    log_error "FETCH_OSC_SPEED_LIMIT must be a non-negative integer, got: '$CURL_SPEED_LIMIT'"
     die 1
   fi
 
   if [[ ! "$CURL_SPEED_TIME" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid FETCH_OSC_SPEED_TIME: $CURL_SPEED_TIME"
+    log_error "FETCH_OSC_SPEED_TIME must be a positive integer, got: '$CURL_SPEED_TIME'"
     die 1
   fi
 
   if [[ ! "$APPLY_MAX_RETRIES" =~ ^[1-9][0-9]*$ ]]; then
-    log_error "Invalid APPLY_OSC_APPLY_MAX_RETRIES: $APPLY_MAX_RETRIES"
+    log_error "APPLY_OSC_APPLY_MAX_RETRIES must be a positive integer, got: '$APPLY_MAX_RETRIES'"
     die 1
   fi
 }
@@ -248,8 +240,7 @@ verify_globals()
 # TIMING
 # ============================================================================
 
-calculate_sleep_time()
-{
+calculate_sleep_time() {
   if [[ -z "$LAST_UPDATE_TIME" ]]; then
     echo 10
     return
@@ -260,7 +251,7 @@ calculate_sleep_time()
   local NEXT_CHECK=$((LAST_UPDATE_TIME + UPDATE_FREQUENCY + UPDATE_TRIM))
   local SLEEP_TIME=$((NEXT_CHECK - NOW))
 
-  if [[ $SLEEP_TIME -lt 1 ]]; then
+  if (( SLEEP_TIME < 1 )); then
     echo 1
   else
     echo $SLEEP_TIME
@@ -271,8 +262,7 @@ calculate_sleep_time()
 # SLEEPING
 # ============================================================================
 
-sleep_with_interrupts()
-{
+sleep_with_interrupts() {
   sleep "$1" &
   wait $!
 }
@@ -281,25 +271,19 @@ sleep_with_interrupts()
 # PATH CONVERSION
 # ============================================================================
 
-get_replicate_path()
-{
-  local ID=$1
-  local ARG
-
-  printf -v DIGIT3 %03u $((ID % 1000))
-  ARG=$((ID / 1000))
-  printf -v DIGIT2 %03u $((ARG % 1000))
-  ARG=$((ARG / 1000))
-  printf -v DIGIT1 %03u $ARG
-  REPLICATE_PATH="$DIGIT1/$DIGIT2/$DIGIT3"
+get_replicate_path() {
+  printf '%03u/%03u/%03u' \
+    $(( $1 / 1000000 )) \
+    $(( ($1 / 1000) % 1000 )) \
+    $(( $1 % 1000 ))
 }
 
 # ============================================================================
 # REMOTE STATE CHECKING
 # ============================================================================
 
-get_latest_available_id()
-{
+get_latest_available_id() {
+  LATEST_AVAILABLE_ID=
   local REMOTE_STATE="$TEMP_SOURCE_DIR/state.txt"
   local REMOTE_STATE_TMP="$REMOTE_STATE.tmp"
 
@@ -318,12 +302,12 @@ get_latest_available_id()
 
     local CURL_EXIT=$?
 
-    if [[ $CURL_EXIT -eq 0 && -s "$REMOTE_STATE_TMP" ]]; then
+    if (( CURL_EXIT == 0 )) && [[ -s "$REMOTE_STATE_TMP" ]]; then
       local SEQ_LINE
       SEQ_LINE=$(grep -E '^sequenceNumber=[1-9][0-9]*$' "$REMOTE_STATE_TMP")
       if [[ -n "$SEQ_LINE" ]]; then
         mv "$REMOTE_STATE_TMP" "$REMOTE_STATE"
-        echo "$((${SEQ_LINE#*=} + 0))"
+        LATEST_AVAILABLE_ID=$((${SEQ_LINE#*=} + 0))
         return 0
       else
         log_error "Downloaded state.txt missing sequenceNumber"
@@ -353,8 +337,7 @@ get_latest_available_id()
 # FILE DOWNLOAD
 # ============================================================================
 
-download_file()
-{
+download_file() {
   local URL="$1"
   local OUTPUT="$2"
   local TMP_FILE="$OUTPUT.tmp"
@@ -372,7 +355,7 @@ download_file()
 
   local CURL_EXIT=$?
 
-  if [[ $CURL_EXIT -ne 0 ]]; then
+  if (( CURL_EXIT != 0 )); then
     rm -f "$TMP_FILE"
     if [[ -s "$CURL_ERROR_LOG" ]]; then
       log_error "Curl error output:"
@@ -400,19 +383,18 @@ download_file()
 # BATCH COLLECTION
 # ============================================================================
 
-collect_minute_diffs()
-{
+collect_minute_diffs() {
   local MAX_AVAILABLE=$1
 
   BATCH_END=$CURRENT_ID
 
   # Determine potential batch end (limited by count and availability)
   local POTENTIAL_END=$((CURRENT_ID + MAX_BATCH_COUNT))
-  if [[ $POTENTIAL_END -gt $MAX_AVAILABLE ]]; then
+  if (( POTENTIAL_END > MAX_AVAILABLE )); then
     POTENTIAL_END=$MAX_AVAILABLE
   fi
 
-  if [[ $POTENTIAL_END -le $CURRENT_ID ]]; then
+  if (( POTENTIAL_END <= CURRENT_ID )); then
     return 1
   fi
 
@@ -429,11 +411,11 @@ collect_minute_diffs()
   for (( ID=CURRENT_ID+1; ID<=POTENTIAL_END; ID++ )); do
     # Check size before downloading next file (like master branch)
     CURRENT_SIZE_MB=$(du -m "$TEMP_TARGET_DIR" 2>/dev/null | awk '{print $1}')
-    if [[ ${CURRENT_SIZE_MB:-0} -gt $MAX_BATCH_MB ]]; then
+    if (( ${CURRENT_SIZE_MB:-0} > MAX_BATCH_MB )); then
       break
     fi
 
-    get_replicate_path "$ID"
+    REPLICATE_PATH=$(get_replicate_path "$ID")
     printf -v TARGET_FILE %09u "$ID"
 
     STATE_URL="$SOURCE_URL/$REPLICATE_PATH.state.txt"
@@ -463,7 +445,7 @@ collect_minute_diffs()
     BATCH_END=$ID
   done
 
-  if [[ $BATCH_END -gt $CURRENT_ID ]]; then
+  if (( BATCH_END > CURRENT_ID )); then
     return 0
   else
     return 1
@@ -474,8 +456,7 @@ collect_minute_diffs()
 # TIMESTAMP EXTRACTION
 # ============================================================================
 
-get_data_version()
-{
+get_data_version() {
   local ID=$1
   printf -v TARGET_FILE %09u "$ID"
 
@@ -498,14 +479,13 @@ get_data_version()
 # BATCH APPLICATION
 # ============================================================================
 
-apply_minute_diffs()
-{
+apply_minute_diffs() {
   local OSC_DIR="$1"
-  local SUCCESS=0
+  local SUCCESS=false
   local RETRY_COUNT=0
 
-  while [[ $SUCCESS -eq 0 && $RETRY_COUNT -lt $APPLY_MAX_RETRIES ]]; do
-    ./update_from_dir --osc-dir="$OSC_DIR" --version="$DATA_VERSION" --flush-size=0 &
+  while [[ "$SUCCESS" == "false" ]] && (( RETRY_COUNT < APPLY_MAX_RETRIES )); do
+    "$EXEC_DIR/update_from_dir" --osc-dir="$OSC_DIR" --version="$DATA_VERSION" --flush-size=0 &
     CHILD_PID=$!
     wait "$CHILD_PID"
     local EXITCODE=$?
@@ -513,7 +493,7 @@ apply_minute_diffs()
 
     case $EXITCODE in
       0)
-        SUCCESS=1
+        SUCCESS=true
         ;;
       3)
         log_error "update_from_dir failed due to dispatcher error (exit code: $EXITCODE)"
@@ -533,12 +513,12 @@ apply_minute_diffs()
         shutdown $EXITCODE
         ;;
       *)
-        if [[ $EXITCODE -ge 128 && $EXITCODE -le 165 ]]; then
+        if (( EXITCODE >= 128 && EXITCODE <= 165 )); then
           log_message "update_from_dir terminated by signal (exit code: $EXITCODE)"
           shutdown $EXITCODE
         else
-          RETRY_COUNT=$((RETRY_COUNT + 1))
-          if [[ $RETRY_COUNT -lt $APPLY_MAX_RETRIES ]]; then
+          (( ++RETRY_COUNT ))
+          if (( RETRY_COUNT < APPLY_MAX_RETRIES )); then
             log_error "update_from_dir failed (exit code: $EXITCODE), attempt $((RETRY_COUNT + 1))/$APPLY_MAX_RETRIES"
             sleep_with_interrupts "$UPDATE_FREQUENCY"
           fi
@@ -547,7 +527,7 @@ apply_minute_diffs()
     esac
   done
 
-  if [[ $SUCCESS -eq 0 ]]; then
+  if [[ "$SUCCESS" == "false" ]]; then
     log_error "Failed to apply batch after $APPLY_MAX_RETRIES attempts"
     return 1
   fi
@@ -559,8 +539,7 @@ apply_minute_diffs()
 # STATE MANAGEMENT
 # ============================================================================
 
-read_current_state()
-{
+read_current_state() {
   if [[ -f "$STATE_FILE" && -s "$STATE_FILE" ]]; then
     cat "$STATE_FILE"
   else
@@ -568,8 +547,7 @@ read_current_state()
   fi
 }
 
-update_state()
-{
+update_state() {
   local NEW_ID=$1
   if ! { echo "$NEW_ID" > "$STATE_FILE.tmp"; }; then
     log_error "Failed to write new state to temporary file"
@@ -585,8 +563,7 @@ update_state()
 # SIGNAL HANDLERS
 # ============================================================================
 
-shutdown()
-{
+shutdown() {
   local EXIT_CODE=${1:-143}
 
   log_message "Shutdown signal received, cleaning up..."
@@ -614,28 +591,46 @@ trap 'shutdown 129' SIGHUP
 # MAIN EXECUTION
 # ============================================================================
 
+if ! command -v curl > /dev/null 2>&1; then
+  echo "ERROR: curl is not available" >&2
+  exit 1
+fi
+
 verify_globals
 
 echo >> "$LOG_FILE"
-log_message "Starting fetch and apply from $SOURCE_URL"
+log_message "-----------------------------------"
+log_message "Starting Fetch and Apply Process ($0)"
+log_message "-----------------------------------"
+log_message "OVERPASS_DIFF_URL                  $SOURCE_URL"
+log_message "OVERPASS_UPDATE_FREQUENCY          $UPDATE_FREQUENCY"
+log_message "FETCH_OSC_UPDATE_TRIM              $UPDATE_TRIM"
+log_message "FETCH_OSC_MAX_BATCH_SIZE           $MAX_BATCH_COUNT"
+log_message "APPLY_OSC_MAX_BATCH_MB             $MAX_BATCH_MB"
+log_message "FETCH_OSC_CONNECT_TIMEOUT          $CURL_CONNECT_TIMEOUT"
+log_message "FETCH_OSC_KEEPALIVE_TIME           $CURL_KEEPALIVE_TIME"
+log_message "FETCH_OSC_MAX_RETRIES              $CURL_MAX_RETRIES"
+log_message "FETCH_OSC_RETRY_DELAY              $CURL_RETRY_DELAY"
+log_message "FETCH_OSC_SPEED_LIMIT              $CURL_SPEED_LIMIT"
+log_message "FETCH_OSC_SPEED_TIME               $CURL_SPEED_TIME"
+log_message "APPLY_OSC_APPLY_MAX_RETRIES        $APPLY_MAX_RETRIES"
+log_message "-----------------------------------"
 
 CURRENT_ID=$(($(read_current_state) + 0))
 
-if [[ $CURRENT_ID -lt 0 ]]; then
+if (( CURRENT_ID < 0 )); then
   log_error "Invalid replicate_id: $CURRENT_ID"
   die 1
 fi
 
-pushd "$EXEC_DIR" > /dev/null || die 1
-
 # Run database migration
 log_message "Running database migration"
-./migrate_database --migrate &
+"$EXEC_DIR/migrate_database" --migrate &
 CHILD_PID=$!
 wait "$CHILD_PID"
 EXIT_CODE=$?
 CHILD_PID=
-if [[ $EXIT_CODE -ne 0 ]]; then
+if (( EXIT_CODE != 0 )); then
   log_error "Database migration failed"
   die 1
 fi
@@ -655,19 +650,18 @@ while true; do
     die 1
   fi
 
-  MAX_AVAILABLE=$(get_latest_available_id)
-
-  if [[ -z "$MAX_AVAILABLE" ]]; then
+  if ! get_latest_available_id; then
     log_error "Fatal: Cannot reach replication source"
     die 1
   fi
+  MAX_AVAILABLE=$LATEST_AVAILABLE_ID
 
   if [[ "$SOURCE_VERIFIED" != "true" ]]; then
     SOURCE_VERIFIED=true
     log_message "Replication source verified"
   fi
 
-  if [[ $MAX_AVAILABLE -le $CURRENT_ID ]]; then
+  if (( MAX_AVAILABLE <= CURRENT_ID )); then
     cleanup_temp_dirs
     SLEEP_TIME=$(calculate_sleep_time)
     log_message "No new files available, sleeping ${SLEEP_TIME}s"

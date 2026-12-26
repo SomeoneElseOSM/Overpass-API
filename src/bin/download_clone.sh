@@ -5,17 +5,6 @@
 #
 # This file is part of Overpass_API.
 #
-# USAGE NOTE: This script downloads large database files and may take hours.
-# For long-running downloads over SSH, use tmux or screen to prevent interruption:
-#
-#   tmux new -s download
-#   ./download_clone.sh --db-dir=/data --source=https://...
-#   # Detach: Ctrl+b, then d
-#   # Reattach later: tmux attach -s download
-#
-# The script is resilient to interruptions and can resume if killed.
-# Simply re-run with the same parameters to continue where it left off.
-#
 # Overpass_API is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
 # published by the Free Software Foundation, either version 3 of the
@@ -30,11 +19,28 @@
 # along with Overpass_API. If not, see <https://www.gnu.org/licenses/>.
 
 # ============================================================================
+# Script: download_clone.sh
+# Purpose: Downloads a database clone from a remote Overpass API instance,
+#          with parallel downloads and resume after interruption
+# Note:    This script downloads large database files and may take hours.
+#          For long-running downloads over SSH, use tmux or screen to prevent
+#          interruption:
+#
+#            tmux new -s download
+#            ./download_clone.sh --db-dir=/data --source=https://...
+#            # Detach: Ctrl+b, then d
+#            # Reattach later: tmux attach -t download
+#
+#          The script is resilient to interruptions and can resume if killed.
+#          Simply re-run with the same parameters to continue where it left
+#          off.
+# ============================================================================
+
+# ============================================================================
 # USAGE
 # ============================================================================
 
-usage()
-{
+usage() {
   cat << EOF
 Usage: $0 [options]
 
@@ -59,44 +65,41 @@ Environment variables:
 EOF
 }
 
-FILES_BASE="\
-nodes.bin nodes.map node_tags_local.bin node_tags_global.bin node_frequent_tags.bin node_keys.bin \
-ways.bin ways.map way_tags_local.bin way_tags_global.bin way_frequent_tags.bin way_keys.bin \
-relations.bin relations.map relation_roles.bin relation_tags_local.bin relation_tags_global.bin relation_frequent_tags.bin relation_keys.bin"
+FILES_BASE=(
+  nodes.bin nodes.map node_tags_local.bin node_tags_global.bin node_frequent_tags.bin node_keys.bin
+  ways.bin ways.map way_tags_local.bin way_tags_global.bin way_frequent_tags.bin way_keys.bin
+  relations.bin relations.map relation_roles.bin relation_tags_local.bin relation_tags_global.bin relation_frequent_tags.bin relation_keys.bin
+)
 
-FILES_META="\
-nodes_meta.bin \
-ways_meta.bin \
-relations_meta.bin \
-user_data.bin user_indices.bin"
+FILES_META=(
+  nodes_meta.bin
+  ways_meta.bin
+  relations_meta.bin
+  user_data.bin user_indices.bin
+)
 
-FILES_ATTIC="\
-nodes_attic.bin nodes_attic.map node_attic_indexes.bin nodes_attic_undeleted.bin nodes_meta_attic.bin \
-node_changelog.bin node_tags_local_attic.bin node_tags_global_attic.bin node_frequent_tags_attic.bin \
-ways_attic.bin ways_attic.map way_attic_indexes.bin ways_attic_undeleted.bin ways_meta_attic.bin \
-way_changelog.bin way_tags_local_attic.bin way_tags_global_attic.bin way_frequent_tags_attic.bin \
-relations_attic.bin relations_attic.map relation_attic_indexes.bin relations_attic_undeleted.bin relations_meta_attic.bin \
-relation_changelog.bin relation_tags_local_attic.bin relation_tags_global_attic.bin relation_frequent_tags_attic.bin"
+FILES_ATTIC=(
+  nodes_attic.bin nodes_attic.map node_attic_indexes.bin nodes_attic_undeleted.bin nodes_meta_attic.bin
+  node_changelog.bin node_tags_local_attic.bin node_tags_global_attic.bin node_frequent_tags_attic.bin
+  ways_attic.bin ways_attic.map way_attic_indexes.bin ways_attic_undeleted.bin ways_meta_attic.bin
+  way_changelog.bin way_tags_local_attic.bin way_tags_global_attic.bin way_frequent_tags_attic.bin
+  relations_attic.bin relations_attic.map relation_attic_indexes.bin relations_attic_undeleted.bin relations_meta_attic.bin
+  relation_changelog.bin relation_tags_local_attic.bin relation_tags_global_attic.bin relation_frequent_tags_attic.bin
+)
 
 # Log error
-log_error()
-{
-  local message="$1"
-  echo "Error: $message" >&2
+log_error() {
+  echo "$(date -u '+%F %T'): ERROR: $1" >&2
 }
 
 # Log warning
-log_warning()
-{
-  local message="$1"
-  echo "Warning: $message" >&2
+log_warning() {
+  echo "$(date -u '+%F %T'): WARNING: $1"
 }
 
 # Log message
-log_message()
-{
-  local message="$1"
-  echo "$message"
+log_message() {
+  echo "$(date -u '+%F %T'): $1"
 }
 
 # ============================================================================
@@ -115,7 +118,7 @@ PARSED=$(getopt \
   --options '' \
   --longoptions 'db-dir:,source:,meta:,parallel:,help' \
   --name "$0" \
-  -- "$@") || { usage; exit 1; }
+  -- "$@") || { usage >&2; exit 1; }
 
 eval set -- "$PARSED"
 
@@ -136,7 +139,7 @@ done
 
 if [[ -z "$CLONE_DIR" ]]; then
   log_error "--db-dir is required (or set OVERPASS_DB_DIR)"
-  usage
+  usage >&2
   exit 1
 fi
 
@@ -144,12 +147,22 @@ CLONE_DIR="$(realpath "$CLONE_DIR")"
 
 if [[ -z "$SOURCE" ]]; then
   log_error "--source is required (or set DOWNLOAD_CLONE_SOURCE)"
-  usage
+  usage >&2
+  exit 1
+fi
+
+if [[ ! "$SOURCE" =~ ^https?://[^[:space:]/]+[^[:space:]]*$ ]]; then
+  log_error "--source must be an http:// or https:// URL, got: '$SOURCE'"
   exit 1
 fi
 
 if ! [[ "$META" =~ ^(yes|no|attic)$ ]]; then
-  log_error "Invalid value for --meta: $META (expected yes, no, or attic)"
+  log_error "--meta must be 'yes', 'no', or 'attic', got: '$META'"
+  exit 1
+fi
+
+if ! command -v curl > /dev/null 2>&1; then
+  log_error "curl is not available"
   exit 1
 fi
 
@@ -157,99 +170,100 @@ fi
 # DOWNLOAD PARAMETERS
 # ============================================================================
 
-PARALLEL_JOBS=${DOWNLOAD_CLONE_PARALLEL_JOBS:-3}      # Number of parallel downloads
-MAX_TIME=${DOWNLOAD_CLONE_MAX_TIME:-86400}            # 24 hours - total time limit for all downloads
-CONNECT_TIMEOUT=${DOWNLOAD_CLONE_CONNECT_TIMEOUT:-30} # Timeout for initial connection
-RETRY_COUNT=${DOWNLOAD_CLONE_RETRY_COUNT:-240}        # Number of retries per file
-RETRY_DELAY=${DOWNLOAD_CLONE_RETRY_DELAY:-15}         # Seconds between retries
-SPEED_LIMIT=${DOWNLOAD_CLONE_SPEED_LIMIT:-16}       # Minimum bytes/sec before considering stalled
-SPEED_TIME=${DOWNLOAD_CLONE_SPEED_TIME:-60}           # Seconds below speed limit before aborting
+PARALLEL_JOBS=${DOWNLOAD_CLONE_PARALLEL_JOBS:-3}
+# The default of 86400 seconds is 24 hours. It limits the total time for all downloads.
+MAX_TIME=${DOWNLOAD_CLONE_MAX_TIME:-86400}
+CONNECT_TIMEOUT=${DOWNLOAD_CLONE_CONNECT_TIMEOUT:-30}
+RETRY_COUNT=${DOWNLOAD_CLONE_RETRY_COUNT:-240}
+RETRY_DELAY=${DOWNLOAD_CLONE_RETRY_DELAY:-15}
+SPEED_LIMIT=${DOWNLOAD_CLONE_SPEED_LIMIT:-16}
+SPEED_TIME=${DOWNLOAD_CLONE_SPEED_TIME:-60}
 MIN_FREE_DISK_PERCENT=${OVERPASS_MIN_FREE_DISK_PERCENT:-5}
 
 if [[ ! "$PARALLEL_JOBS" =~ ^[1-9][0-9]*$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_PARALLEL_JOBS: $PARALLEL_JOBS"
+  log_error "DOWNLOAD_CLONE_PARALLEL_JOBS must be a positive integer, got: '$PARALLEL_JOBS'"
   exit 1
 fi
 
 if [[ ! "$MAX_TIME" =~ ^[1-9][0-9]*$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_MAX_TIME: $MAX_TIME"
+  log_error "DOWNLOAD_CLONE_MAX_TIME must be a positive integer, got: '$MAX_TIME'"
   exit 1
 fi
 
 if [[ ! "$CONNECT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_CONNECT_TIMEOUT: $CONNECT_TIMEOUT"
+  log_error "DOWNLOAD_CLONE_CONNECT_TIMEOUT must be a positive integer, got: '$CONNECT_TIMEOUT'"
   exit 1
 fi
 
-if [[ ! "$RETRY_COUNT" =~ ^[0-9]+$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_RETRY_COUNT: $RETRY_COUNT"
+if [[ ! "$RETRY_COUNT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  log_error "DOWNLOAD_CLONE_RETRY_COUNT must be a non-negative integer, got: '$RETRY_COUNT'"
   exit 1
 fi
 
-if [[ ! "$RETRY_DELAY" =~ ^[0-9]+$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_RETRY_DELAY: $RETRY_DELAY"
+if [[ ! "$RETRY_DELAY" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  log_error "DOWNLOAD_CLONE_RETRY_DELAY must be a non-negative integer, got: '$RETRY_DELAY'"
   exit 1
 fi
 
-if [[ ! "$SPEED_LIMIT" =~ ^[0-9]+$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_SPEED_LIMIT: $SPEED_LIMIT"
+if [[ ! "$SPEED_LIMIT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  log_error "DOWNLOAD_CLONE_SPEED_LIMIT must be a non-negative integer, got: '$SPEED_LIMIT'"
   exit 1
 fi
 
 if [[ ! "$SPEED_TIME" =~ ^[1-9][0-9]*$ ]]; then
-  log_error "Invalid value for DOWNLOAD_CLONE_SPEED_TIME: $SPEED_TIME"
+  log_error "DOWNLOAD_CLONE_SPEED_TIME must be a positive integer, got: '$SPEED_TIME'"
   exit 1
 fi
 
-if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^[0-9]+$ || $MIN_FREE_DISK_PERCENT -ge 100 ]]; then
-  log_error "Invalid value for OVERPASS_MIN_FREE_DISK_PERCENT: $MIN_FREE_DISK_PERCENT (expected integer 0-99)"
+if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^(0|[1-9][0-9]*)$ ]] || (( MIN_FREE_DISK_PERCENT >= 100 )); then
+  log_error "OVERPASS_MIN_FREE_DISK_PERCENT must be an integer from 0 to 99, got: '$MIN_FREE_DISK_PERCENT'"
   exit 1
 fi
 
 LOCK_FILE="$CLONE_DIR/.download_clone.lock"
-INTERRUPTED=0
+INTERRUPTED=false
 REMOTE_DIR=
 
 # Cleanup function - called on exit or interruption
 # $1 - exit code (optional, defaults to $?)
-cleanup()
-{
+cleanup() {
   local exit_code=${1:-$?}
 
-  if [[ $INTERRUPTED -eq 1 ]]; then
-  {
+  if [[ "$INTERRUPTED" == "true" ]]; then
     echo
     # Remove incomplete .tmp files and aria2c control files
     find "$CLONE_DIR" -name "*.tmp" -type f -delete 2>/dev/null
     find "$CLONE_DIR" -name "*.aria2" -type f -delete 2>/dev/null
-  }; fi
+  fi
 
   # Only remove lock file if it contains our PID
   if [[ -f "$LOCK_FILE" ]]; then
-  {
     local lock_pid
     lock_pid=$(cat "$LOCK_FILE" 2>/dev/null)
     if [[ "$lock_pid" == "$$" ]]; then
-    {
       rm -f "$LOCK_FILE"
-    }; fi
-  }; fi
+    fi
+  fi
 
   exit "$exit_code"
 }
 
+# Helper to allow sleep to be interrupted
+sleep_with_interrupts() {
+  sleep "$1" &
+  wait $!
+}
+
 # Signal handler for graceful interruption
 # $1 - exit code (128 + signal number)
-handle_interrupt()
-{
-  INTERRUPTED=1
+shutdown() {
+  INTERRUPTED=true
   cleanup "$1"
 }
 
 # Get remote file size using HTTP HEAD request
 # Returns: size in bytes, or empty string on error
-get_remote_file_size()
-{
+get_remote_file_size() {
   local url="$1"
   local headers
   local size
@@ -274,8 +288,7 @@ get_remote_file_size()
 
 # Check if local file matches remote file by size
 # Returns 0 if file is complete, 1 otherwise
-is_file_complete()
-{
+is_file_complete() {
   local url="$1"
   local local_file="$2"
   local remote_size
@@ -296,7 +309,7 @@ is_file_complete()
   local_size=$(stat -f%z "$local_file" 2>/dev/null || stat -c%s "$local_file" 2>/dev/null)
 
   # Sizes must match
-  if [[ "$local_size" -ne "$remote_size" ]]; then
+  if (( local_size != remote_size )); then
     return 1
   fi
 
@@ -304,51 +317,44 @@ is_file_complete()
 }
 
 # Check and create lock file to prevent concurrent runs
-acquire_lock()
-{
+acquire_lock() {
   if [[ -f "$LOCK_FILE" ]]; then
-  {
     local lock_pid
     lock_pid=$(cat "$LOCK_FILE" 2>/dev/null)
     if [[ -n "$lock_pid" ]] && kill -0 "$lock_pid" 2>/dev/null; then
-    {
       log_error "Another instance of this script is already running (PID: $lock_pid)\nIf this is incorrect, remove the lock file: $LOCK_FILE"
       exit 1
-    }
     else
-    {
       log_message "Removing stale lock file from PID $lock_pid"
       rm -f "$LOCK_FILE"
-    }; fi
-  }; fi
+    fi
+  fi
 
   # Create lock file with current PID
   if ! echo $$ > "$LOCK_FILE"; then
-  {
     log_error "Failed to create lock file: $LOCK_FILE"
     exit 1
-  }; fi
+  fi
 }
 
 # Check that CLONE_DIR has enough free space for remaining downloads.
 # Skips files already verified complete by is_file_complete().
-check_clone_disk_space()
-{
-  local files file data_url idx_url size total_bytes threshold free_bytes
+check_clone_disk_space() {
+  local files=()
+  local file data_url idx_url size total_bytes threshold free_bytes
 
   log_message "Checking file sizes and free disk space..."
 
-  files="$FILES_BASE"
+  files+=("${FILES_BASE[@]}")
   if [[ "$META" == "yes" || "$META" == "attic" ]]; then
-    files="$files $FILES_META"
+    files+=("${FILES_META[@]}")
   fi
   if [[ "$META" == "attic" ]]; then
-    files="$files $FILES_ATTIC"
+    files+=("${FILES_ATTIC[@]}")
   fi
 
   total_bytes=0
-  for file in $files; do
-  {
+  for file in "${files[@]}"; do
     data_url="$REMOTE_DIR/$file"
     idx_url="$REMOTE_DIR/$file.idx"
 
@@ -361,26 +367,25 @@ check_clone_disk_space()
       size=$(get_remote_file_size "$idx_url")
       [[ -n "$size" ]] && total_bytes=$(( total_bytes + size ))
     fi
-  }; done
+  done
 
-  if [[ $total_bytes -eq 0 ]]; then
+  if (( total_bytes == 0 )); then
     return 0
   fi
 
   threshold=$(( total_bytes * (100 + MIN_FREE_DISK_PERCENT) / 100 ))
   free_bytes=$(df --output=avail -B1 "$CLONE_DIR" | tail -1 | tr -d ' ')
 
-  if [[ $free_bytes -lt $threshold ]]; then
+  if (( free_bytes < threshold )); then
     log_error "Insufficient free disk space on database filesystem: ${free_bytes} bytes free (minimum: ${threshold} bytes)"
     exit 1
   fi
 }
 
 # Download multiple files in parallel using curl's built-in parallel support
-# Takes a space-separated list of filenames
-download_files_parallel()
-{
-  local files="$1"
+# Takes the filenames as arguments
+download_files_parallel() {
+  local files=("$@")
   local curl_args
   local CURL_ERROR_LOG="$CLONE_DIR/curl_error_$$.log"
 
@@ -388,13 +393,11 @@ download_files_parallel()
   local DEADLINE=$(($(date '+%s') + MAX_TIME))
 
   # while current time is less than deadline
-  while [[ $(date '+%s') -lt $DEADLINE ]]; do
-  {
+  while (( $(date '+%s') < DEADLINE )); do
     curl_args=()
 
     # Build list of files that need downloading
-    for file in $files; do
-    {
+    for file in "${files[@]}"; do
       local data_file="$CLONE_DIR/$file"
       local idx_file="$CLONE_DIR/$file.idx"
       local data_url="$REMOTE_DIR/$file"
@@ -402,22 +405,19 @@ download_files_parallel()
 
       # Check data file
       if ! is_file_complete "$data_url" "$data_file"; then
-      {
         log_message "Fetching $file"
         curl_args+=("$data_url" -o "$data_file.tmp")
-      }; fi
+      fi
 
       # Check index file
       if ! is_file_complete "$idx_url" "$idx_file"; then
-      {
         log_message "Fetching $file.idx"
         curl_args+=("$idx_url" -o "$idx_file.tmp")
-      }; fi
-    }; done
+      fi
+    done
 
     # Download all files in parallel if there are any to download
-    if [[ ${#curl_args[@]} -gt 0 ]]; then
-    {
+    if (( ${#curl_args[@]} > 0 )); then
       echo
       curl --parallel --parallel-immediate --parallel-max "$PARALLEL_JOBS" \
         -f -S -L \
@@ -436,8 +436,7 @@ download_files_parallel()
 
       echo "curl command completed"
 
-      if [[ $CURL_EXIT -ne 0 ]]; then
-      {
+      if (( CURL_EXIT != 0 )); then
         log_warning "Batch download failed (curl exit code: $CURL_EXIT)"
 
         # Log curl error details if available
@@ -449,28 +448,28 @@ download_files_parallel()
         fi
 
         # Determine if error is recoverable
-        local recoverable=0
+        local recoverable=false
 
         case $CURL_EXIT in
           # Recoverable: transient network/server issues
           6)  log_message "Exit 6: Could not resolve host (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           7)  log_message "Exit 7: Failed to connect to host (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           16) log_message "Exit 16: HTTP/2 protocol error (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           18) log_message "Exit 18: Partial file transfer (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           28) log_message "Exit 28: Operation timeout (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           35) log_message "Exit 35: SSL connect error (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           52) log_message "Exit 52: Empty reply from server (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           55) log_message "Exit 55: Failed sending network data (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
           56) log_message "Exit 56: Failed receiving network data (will retry)"
-              recoverable=1 ;;
+              recoverable=true ;;
 
           # Non-recoverable: local filesystem issues
           23) log_error "Exit 23: Write error (non-recoverable)" ;;
@@ -484,7 +483,7 @@ download_files_parallel()
               http_codes=$(sed -nE 's/.*\(22\).*error: ([0-9]+).*/\1/p' "$CURL_ERROR_LOG" | sort -u)
 
               # Check for non-recoverable HTTP status codes
-              local has_non_recoverable=0
+              local has_non_recoverable=false
               for code in $http_codes; do
                 case $code in
                   # Recoverable HTTP errors
@@ -494,18 +493,18 @@ download_files_parallel()
                   # Non-recoverable HTTP errors
                   400|401|403|404|405|410)
                     log_error "  HTTP $code: non-recoverable"
-                    has_non_recoverable=1
+                    has_non_recoverable=true
                     ;;
                   # Unknown HTTP errors: treat as non-recoverable to be safe
                   *)
                     log_error "  HTTP $code: unknown (treating as non-recoverable)"
-                    has_non_recoverable=1
+                    has_non_recoverable=true
                     ;;
                 esac
               done
 
-              if [[ $has_non_recoverable -eq 0 ]]; then
-                recoverable=1
+              if [[ "$has_non_recoverable" == "false" ]]; then
+                recoverable=true
               fi
               ;;
 
@@ -514,20 +513,19 @@ download_files_parallel()
         esac
 
         # Non-recoverable: delete .tmp files and exit
-        if [[ $recoverable -eq 0 ]]; then
-          for file in $files; do
+        if [[ "$recoverable" == "false" ]]; then
+          for file in "${files[@]}"; do
             rm -f "$CLONE_DIR/$file.tmp" "$CLONE_DIR/$file.idx.tmp"
           done
           rm -f "$CURL_ERROR_LOG"
           exit 1
         fi
-      }; fi
+      fi
 
       rm -f "$CURL_ERROR_LOG"
 
       # Move complete .tmp files to final destinations
-      for file in $files; do
-      {
+      for file in "${files[@]}"; do
         local data_tmp="$CLONE_DIR/$file.tmp"
         local idx_tmp="$CLONE_DIR/$file.idx.tmp"
         local data_url="$REMOTE_DIR/$file"
@@ -540,20 +538,18 @@ download_files_parallel()
         if [[ -f "$idx_tmp" ]] && is_file_complete "$idx_url" "$idx_tmp"; then
           mv "$idx_tmp" "$CLONE_DIR/$file.idx" || exit 1
         fi
-      }; done
+      done
 
       # Recoverable error: sleep and retry
-      if [[ $CURL_EXIT -ne 0 ]]; then
+      if (( CURL_EXIT != 0 )); then
         log_message "Retrying in $RETRY_DELAY seconds..."
-        sleep "$RETRY_DELAY"
+        sleep_with_interrupts "$RETRY_DELAY"
       fi
-    }
     else
-    {
       # All files are complete
       return 0
-    }; fi
-  }; done
+    fi
+  done
 
   # If we reach here, time limit was reached
   log_error "Time limit reached without completing all downloads"
@@ -564,15 +560,13 @@ download_files_parallel()
 # ARIA2C DOWNLOAD
 # ============================================================================
 
-download_files_with_aria2c()
-{
-  local files="$1"
+download_files_with_aria2c() {
+  local files=("$@")
   local ARIA2C_INPUT
   ARIA2C_INPUT="$CLONE_DIR/aria2c_batch_$$.txt"
   rm -f "$ARIA2C_INPUT"
 
-  for file in $files; do
-  {
+  for file in "${files[@]}"; do
     local data_url="$REMOTE_DIR/$file"
     local idx_url="$REMOTE_DIR/$file.idx"
 
@@ -585,13 +579,12 @@ download_files_with_aria2c()
       log_message "Fetching $file.idx"
       printf '%s\n  out=%s\n' "$idx_url" "$file.idx.tmp" >> "$ARIA2C_INPUT"
     fi
-  }; done
+  done
 
   if [[ ! -s "$ARIA2C_INPUT" ]]; then
-  {
     rm -f "$ARIA2C_INPUT"
     return 0
-  }; fi
+  fi
 
   echo
   aria2c \
@@ -611,8 +604,7 @@ download_files_with_aria2c()
   local ARIA2C_EXIT=$?
   rm -f "$ARIA2C_INPUT"
 
-  if [[ $ARIA2C_EXIT -ne 0 ]]; then
-  {
+  if (( ARIA2C_EXIT != 0 )); then
     log_warning "Batch download failed (aria2c exit code: $ARIA2C_EXIT)"
     case $ARIA2C_EXIT in
       2)  log_error "Exit 2: Timeout" ;;
@@ -624,12 +616,11 @@ download_files_with_aria2c()
       *)  log_error "Exit $ARIA2C_EXIT: Download failed" ;;
     esac
     exit 1
-  }; fi
+  fi
 
   echo "aria2c command completed"
 
-  for file in $files; do
-  {
+  for file in "${files[@]}"; do
     local data_tmp="$CLONE_DIR/$file.tmp"
     local idx_tmp="$CLONE_DIR/$file.idx.tmp"
     local data_url="$REMOTE_DIR/$file"
@@ -642,22 +633,19 @@ download_files_with_aria2c()
     if [[ -f "$idx_tmp" ]] && is_file_complete "$idx_url" "$idx_tmp"; then
       mv "$idx_tmp" "$CLONE_DIR/$file.idx" || exit 1
     fi
-  }; done
+  done
 }
 
-download_files()
-{
-  local files="$1"
+download_files() {
   if [[ "$USE_ARIA2C" == "true" ]]; then
-    download_files_with_aria2c "$files"
+    download_files_with_aria2c "$@"
   else
-    download_files_parallel "$files"
+    download_files_parallel "$@"
   fi
 }
 
 # Main function
-main()
-{
+main() {
   if command -v aria2c > /dev/null 2>&1; then
     USE_ARIA2C=true
   else
@@ -686,64 +674,57 @@ main()
   fi
 
   if ! mkdir -p "$CLONE_DIR"; then
-  {
     log_error "Failed to create or access database directory: $CLONE_DIR"
     exit 1
-  }; fi
+  fi
 
   # Fetch the clone URL from the trigger_clone endpoint
   if ! curl -f -s -S -L --max-time "$CONNECT_TIMEOUT" -o "$CLONE_DIR/base-url" "$SOURCE/trigger_clone"; then
-  {
     log_error "Failed to retrieve clone URL from trigger endpoint"
     exit 1
-  }; fi
+  fi
 
   # Read and validate the clone URL
   REMOTE_DIR=$(cat "$CLONE_DIR/base-url")
 
   if [[ -z "$REMOTE_DIR" ]]; then
-  {
     log_error "Empty URL from trigger_clone"
     exit 1
-  }; fi
+  fi
 
   if [[ ! "$REMOTE_DIR" =~ ^https?://[^[:space:]]+$ ]]; then
-  {
     log_error "Invalid URL from trigger_clone"
     exit 1
-  }; fi
+  fi
 
   # Verify clone is accessible by fetching replicate_id
   if ! curl -f -s -S -L --max-time "$CONNECT_TIMEOUT" -o "$CLONE_DIR/replicate_id" "$REMOTE_DIR/replicate_id"; then
-  {
     log_error "Clone not accessible"
     exit 1
-  }; fi
+  fi
 
   check_clone_disk_space
 
   acquire_lock
 
   # Download files
-  download_files "$FILES_BASE"
+  download_files "${FILES_BASE[@]}"
 
   if [[ $META == "yes" || $META == "attic" ]]; then
-  {
-    download_files "$FILES_META"
-  }; fi
+    download_files "${FILES_META[@]}"
+  fi
 
   if [[ $META == "attic" ]]; then
-  {
-    download_files "$FILES_ATTIC"
-  }; fi
+    download_files "${FILES_ATTIC[@]}"
+  fi
 
   log_message "Database ready"
 }
 
 # Set up signal handlers (exit code = 128 + signal number)
-trap 'handle_interrupt 143' SIGTERM
-trap 'handle_interrupt 130' SIGINT
-trap 'handle_interrupt 129' SIGHUP
+trap 'shutdown 143' SIGTERM
+trap 'shutdown 130' SIGINT
+trap 'shutdown 129' SIGHUP
 trap cleanup EXIT
 
 # Run main

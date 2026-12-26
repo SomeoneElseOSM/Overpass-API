@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
 # Copyright 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 Roland Olbricht et al.
+# With improvements in 2026 by Kai Johnson
 #
 # This file is part of Overpass_API.
-# With improvements in 2026 by Kai Johnson
 #
 # Overpass_API is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
@@ -18,9 +18,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with Overpass_API. If not, see <https://www.gnu.org/licenses/>.
 
-usage()
-{
-  cat << EOF
+# ============================================================================
+# Script: rules_loop.sh
+# Purpose: Updates the area data with osm3s_query after the database changes,
+#          or once a day at a set time
+# ============================================================================
+
+usage() {
+  cat >&2 << EOF
 Usage: $0 [db_dir]
 
   db_dir   (Optional, deprecated) Database directory; ignored if provided
@@ -40,28 +45,45 @@ EOF
 
 if [[ -n "$1" ]]; then
   echo "INFO: The DB_DIR argument is deprecated and is no longer used"
-  usage
 fi
 
 EXEC_DIR="$(dirname "$(realpath "$0")")"
 
-DB_DIR=$("$EXEC_DIR"/dispatcher --show-dir) || { echo "ERROR: dispatcher --show-dir failed"; exit 1; }
+DB_DIR=$("$EXEC_DIR"/dispatcher --show-dir) || { echo "ERROR: dispatcher --show-dir failed" >&2; exit 1; }
 if ! [[ -d $DB_DIR && -w $DB_DIR ]]; then
-  echo "ERROR: Database directory '$DB_DIR' is not a writeable directory"
+  echo "ERROR: Database directory '$DB_DIR' is not a writeable directory" >&2
   exit 1
 fi
 
 DB_DIR="$(realpath "$DB_DIR")"
 
-if [[ ! -f "$DB_DIR/nodes.bin" || ! -f "$DB_DIR/ways.bin" || ! -f "$DB_DIR/relations.bin" ]]; then
-  echo "ERROR: Database is not initialized (missing nodes.bin, ways.bin, or relations.bin)"
+# Return 0 if directory $1 holds the skeleton files of an initialized database
+# (nodes.bin, ways.bin and relations.bin). Return 1 if any is missing. Return 2
+# if $1 is not a directory. This is the initialization test of
+# detect_database_meta_state() in the other scripts. The mode is not needed here.
+database_is_initialized() {
+  local DIR="$1"
+  local TRUNK
+
+  if [[ ! -d "$DIR" ]]; then
+    echo "ERROR: database_is_initialized: not a directory: '$DIR'" >&2
+    return 2
+  fi
+
+  for TRUNK in nodes ways relations; do
+    [[ -f "$DIR/$TRUNK.bin" ]] || return 1
+  done
+}
+
+if ! database_is_initialized "$DB_DIR"; then
+  echo "ERROR: Database is not initialized (missing nodes.bin, ways.bin, or relations.bin)" >&2
   exit 1
 fi
 
 OVERPASS_UPDATE_FREQUENCY="${OVERPASS_UPDATE_FREQUENCY:-60}"
 
 if [[ ! "$OVERPASS_UPDATE_FREQUENCY" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: OVERPASS_UPDATE_FREQUENCY must be a positive integer, got: '$OVERPASS_UPDATE_FREQUENCY'"
+  echo "ERROR: OVERPASS_UPDATE_FREQUENCY must be a positive integer, got: '$OVERPASS_UPDATE_FREQUENCY'" >&2
   usage
   exit 1
 fi
@@ -72,7 +94,7 @@ POLL_INTERVAL=$(( OVERPASS_UPDATE_FREQUENCY / 60 ))
 AREA_RULES_FILE="${AREA_RULES_FILE:-$DB_DIR/rules/areas.osm3s}"
 
 if [[ ! -f "$AREA_RULES_FILE" ]]; then
-  echo "ERROR: Rules file not found: '$AREA_RULES_FILE'"
+  echo "ERROR: Rules file not found: '$AREA_RULES_FILE'" >&2
   usage
   exit 1
 fi
@@ -81,16 +103,15 @@ AREA_UPDATE_TIME="${AREA_UPDATE_TIME:-}"
 
 if [[ -n "$AREA_UPDATE_TIME" ]] && \
    [[ ! "$AREA_UPDATE_TIME" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
-  echo "ERROR: AREA_UPDATE_TIME must be in HH:MM format (00:00-23:59), got: '$AREA_UPDATE_TIME'"
+  echo "ERROR: AREA_UPDATE_TIME must be in HH:MM format (00:00-23:59), got: '$AREA_UPDATE_TIME'" >&2
   usage
   exit 1
 fi
 
 if [[ -n "$AREA_UPDATE_TIME" ]]; then
-  DATE_CHECK=$(date -d "today $AREA_UPDATE_TIME" +%s 2>/dev/null)
-  if [[ "$?" -ne 0 || ! "$DATE_CHECK" =~ ^[0-9]+$ ]]; then
-    echo "ERROR: The 'date' command on this system cannot parse relative date expressions (e.g., 'today 03:00')."
-    echo "Update your system packages, install GNU date, or use the Docker container instead."
+  if ! DATE_CHECK=$(date -d "today $AREA_UPDATE_TIME" +%s 2>/dev/null) || [[ ! "$DATE_CHECK" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: The 'date' command on this system cannot parse relative date expressions (e.g., 'today 03:00')." >&2
+    echo "Update your system packages, install GNU date, or use the Docker container instead." >&2
     exit 1
   fi
 fi
@@ -102,7 +123,11 @@ fi
 LOG_FILE="$DB_DIR/rules_loop.log"
 
 log_message() {
-  echo "$(date -u '+%F %T'): $1" >> "$LOG_FILE"
+  if [[ -t 1 ]]; then
+    echo "$(date -u '+%F %T'): $1" | tee -a "$LOG_FILE"
+  else
+    echo "$(date -u '+%F %T'): $1" >> "$LOG_FILE"
+  fi
 }
 
 # ============================================================================
@@ -119,7 +144,7 @@ calculate_sleep_time() {
       SLEEP_TIME=$AREA_SLEEP
     fi
   fi
-  if [[ $SLEEP_TIME -lt 1 ]]; then
+  if (( SLEEP_TIME < 1 )); then
     echo "$POLL_INTERVAL"
   else
     echo "$SLEEP_TIME"
@@ -196,7 +221,7 @@ while true; do
     wait "$QUERY_PID"
     QUERY_EXIT=$?
     QUERY_PID=""
-    if [[ $QUERY_EXIT -ne 0 ]]; then
+    if (( QUERY_EXIT != 0 )); then
       log_message "Area update failed (osm3s_query exit code $QUERY_EXIT)"
     else
       log_message "Area update finished"

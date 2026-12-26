@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 Roland Olbricht et al.
-# With improvements in 2025, 2026 by Kai Johnson
+# Copyright 2025, 2026 Kai Johnson
 #
 # This file is part of Overpass_API.
 #
@@ -18,8 +17,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with Overpass_API. If not, see <https://www.gnu.org/licenses/>.
 
+# ============================================================================
+# Script: run_osm3s.sh
+# Purpose: Starts and supervises the dispatchers and update processes of an
+#          Overpass instance
+# ============================================================================
+
 usage() {
-  cat <<EOF
+  cat >&2 <<EOF
 Usage: $0
     --run=REPLICATE_ID 
     --db-dir=DB_DIR 
@@ -57,6 +62,8 @@ Environment variables (overridden by arguments):
 
 Environment variables (no argument equivalent):
   OVERPASS_SOCKET_DIR           Directory for dispatcher socket files (default: DB_DIR)
+  OVERPASS_UPDATE_FREQUENCY     Update interval of the replication source in seconds:
+                                60, 3600, or 86400 (default: detected from DIFF_URL)
   OVERPASS_STALL_MULTIPLIER     Stall detection threshold as a multiple of update
                                 frequency
   OVERPASS_CLEANUP_INTERVAL     How often to run diff cleanup, in hours (default: 24)
@@ -78,6 +85,13 @@ Environment variables (no argument equivalent):
   DISPATCHER_ALLOW_DUPLICATE_QUERIES
                                 Allow duplicate queries: yes|no (default: yes)
   DISPATCHER_LIMIT_CLIENT_ZERO  Apply rate limit to local queries: yes|no (default: no)
+  FETCH_OSC_CONNECT_TIMEOUT     Connection timeout in seconds for replication
+                                source requests (default: 30)
+  FETCH_OSC_KEEPALIVE_TIME      Seconds to keep idle connections alive (default: 20)
+  FETCH_OSC_SPEED_LIMIT         Minimum download speed in bytes/sec; 0 to disable
+                                (default: 1024)
+  FETCH_OSC_SPEED_TIME          Time in seconds over which to check minimum speed
+                                (default: 30)
 
 See usage for fetch_osc.sh, apply_osc_to_db.sh, rules_loop.sh, and backup.sh for
 additional environment variable parameters.
@@ -92,15 +106,17 @@ Help: $0
 EOF
 }
 
-sleep_with_interrupts()
-{
+sleep_with_interrupts() {
   sleep "$1" &
   wait $!
 }
 
-message()
-{
+message() {
   echo "$(date -u '+%F %T'): $1"
+}
+
+error() {
+  echo "$(date -u '+%F %T'): ERROR: $1" >&2
 }
 
 # ============================================================================
@@ -136,61 +152,61 @@ while true; do
 done
 
 if [[ -z $START_ID ]]; then
-  message "ERROR: --run is required"
+  error "--run is required"
   usage
   exit 1
 fi
 
 if [[ "$START_ID" != "auto" && ! "$START_ID" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: Invalid --run value '$START_ID': must be a positive integer or 'auto'"
+  error "--run must be a positive integer or 'auto', got: '$START_ID'"
   usage
   exit 1
 fi
 
 if [[ -z $OVERPASS_DB_DIR ]]; then
-  message "ERROR: --db-dir is required"
+  error "--db-dir is required"
   usage
   exit 1
 fi
 
 if ! [[ -d $OVERPASS_DB_DIR && -w $OVERPASS_DB_DIR ]]; then
-  message "ERROR: --db-dir '$OVERPASS_DB_DIR' is not a writeable directory"
+  error "--db-dir '$OVERPASS_DB_DIR' is not a writeable directory"
   usage
   exit 1
 fi
     
 if [[ -z $OVERPASS_DIFF_DIR ]]; then
-  message "ERROR: --diff-dir is required"
+  error "--diff-dir is required"
   usage
   exit 1
 fi
 
 if ! [[ -d "$OVERPASS_DIFF_DIR" && -w "$OVERPASS_DIFF_DIR" ]]; then
-  message "ERROR: --diff-dir '$OVERPASS_DIFF_DIR' is not a writeable directory"
+  error "--diff-dir '$OVERPASS_DIFF_DIR' is not a writeable directory"
   usage
   exit 1
 fi
 
 if [[ -z $OVERPASS_DIFF_URL ]]; then
-  message "ERROR: --diff-url is required"
+  error "--diff-url is required"
   usage
   exit 1
 fi
 
 if [[ ! "$OVERPASS_DIFF_URL" =~ ^https?:// ]]; then
-  message "ERROR: Invalid OVERPASS_DIFF_URL '$OVERPASS_DIFF_URL': must start with http:// or https://"
+  error "--diff-url must start with 'http://' or 'https://', got: '$OVERPASS_DIFF_URL'"
   usage
   exit 1
 fi
 
 if [[ $OVERPASS_META_MODE != "attic" && $OVERPASS_META_MODE != "yes" && $OVERPASS_META_MODE != "no" ]]; then
-  message "ERROR: --meta must be 'attic', 'yes', or 'no'"
+  error "--meta must be 'attic', 'yes', or 'no', got: '$OVERPASS_META_MODE'"
   usage
   exit 1
 fi
 
 if [[ $AREAS != "yes" && $AREAS != "no" ]]; then
-  message "ERROR: --areas must be 'yes' or 'no'"
+  error "--areas must be 'yes' or 'no', got: '$AREAS'"
   usage
   exit 1
 fi
@@ -204,6 +220,7 @@ OVERPASS_DB_DIR="$(realpath "$OVERPASS_DB_DIR")"
 # ============================================================================
 
 OVERPASS_SOCKET_DIR=${OVERPASS_SOCKET_DIR:-"$OVERPASS_DB_DIR"}
+OVERPASS_UPDATE_FREQUENCY=${OVERPASS_UPDATE_FREQUENCY:-}
 OVERPASS_STALL_MULTIPLIER=${OVERPASS_STALL_MULTIPLIER:-}
 OVERPASS_CLEANUP_INTERVAL=${OVERPASS_CLEANUP_INTERVAL:-24}
 OVERPASS_CLEANUP_KEEP_HOURS=${OVERPASS_CLEANUP_KEEP_HOURS:-72}
@@ -218,37 +235,47 @@ DISPATCHER_AREAS_TIME=${DISPATCHER_AREAS_TIME:-$DISPATCHER_BASE_TIME}
 DISPATCHER_RATE_LIMIT=${DISPATCHER_RATE_LIMIT:-0}
 DISPATCHER_ALLOW_DUPLICATE_QUERIES=${DISPATCHER_ALLOW_DUPLICATE_QUERIES:-yes}
 DISPATCHER_LIMIT_CLIENT_ZERO=${DISPATCHER_LIMIT_CLIENT_ZERO:-no}
+FETCH_OSC_CONNECT_TIMEOUT=${FETCH_OSC_CONNECT_TIMEOUT:-30}
+FETCH_OSC_KEEPALIVE_TIME=${FETCH_OSC_KEEPALIVE_TIME:-20}
+FETCH_OSC_SPEED_LIMIT=${FETCH_OSC_SPEED_LIMIT:-1024}
+FETCH_OSC_SPEED_TIME=${FETCH_OSC_SPEED_TIME:-30}
 
 if ! [[ -d "$OVERPASS_SOCKET_DIR" && -w "$OVERPASS_SOCKET_DIR" ]]; then
-  message "ERROR: OVERPASS_SOCKET_DIR '$OVERPASS_SOCKET_DIR' is not a writeable directory"
+  error "OVERPASS_SOCKET_DIR '$OVERPASS_SOCKET_DIR' is not a writeable directory"
   usage
   exit 1
 fi
 
 OVERPASS_SOCKET_DIR="$(realpath "$OVERPASS_SOCKET_DIR")"
 
+if [[ -n "$OVERPASS_UPDATE_FREQUENCY" && ! "$OVERPASS_UPDATE_FREQUENCY" =~ ^(60|3600|86400)$ ]]; then
+  error "OVERPASS_UPDATE_FREQUENCY must be 60, 3600, or 86400, got: '$OVERPASS_UPDATE_FREQUENCY'"
+  usage
+  exit 1
+fi
+
 if [[ -n "$OVERPASS_STALL_MULTIPLIER" && ! "$OVERPASS_STALL_MULTIPLIER" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: OVERPASS_STALL_MULTIPLIER must be a positive integer, got: '$OVERPASS_STALL_MULTIPLIER'"
+  error "OVERPASS_STALL_MULTIPLIER must be a positive integer, got: '$OVERPASS_STALL_MULTIPLIER'"
   usage
   exit 1
 fi
 
 if [[ ! "$OVERPASS_CLEANUP_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: OVERPASS_CLEANUP_INTERVAL must be a positive integer, got: '$OVERPASS_CLEANUP_INTERVAL'"
+  error "OVERPASS_CLEANUP_INTERVAL must be a positive integer, got: '$OVERPASS_CLEANUP_INTERVAL'"
   usage
   exit 1
 fi
 
 if [[ ! "$OVERPASS_CLEANUP_KEEP_HOURS" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: OVERPASS_CLEANUP_KEEP_HOURS must be a positive integer, got: '$OVERPASS_CLEANUP_KEEP_HOURS'"
+  error "OVERPASS_CLEANUP_KEEP_HOURS must be a positive integer, got: '$OVERPASS_CLEANUP_KEEP_HOURS'"
   usage
   exit 1
 fi
 
-BACKUP="no"
+BACKUP=false
 if [[ -n "$OVERPASS_BACKUP_DIR" ]]; then
   if ! [[ -d "$OVERPASS_BACKUP_DIR" && -w "$OVERPASS_BACKUP_DIR" ]]; then
-    message "ERROR: OVERPASS_BACKUP_DIR '$OVERPASS_BACKUP_DIR' is not a writeable directory"
+    error "OVERPASS_BACKUP_DIR '$OVERPASS_BACKUP_DIR' is not a writeable directory"
     usage
     exit 1
   fi
@@ -256,7 +283,7 @@ if [[ -n "$OVERPASS_BACKUP_DIR" ]]; then
   OVERPASS_BACKUP_DIR="$(realpath "$OVERPASS_BACKUP_DIR")"
   
   if [[ -n "$OVERPASS_BACKUP_TIME" || -n "$OVERPASS_BACKUP_DAY" ]]; then
-    BACKUP="yes"
+    BACKUP=true
   else
     message "INFO: Specify OVERPASS_BACKUP_TIME or OVERPASS_BACKUP_DAY to enable backups"
   fi
@@ -264,7 +291,7 @@ fi
 
 if [[ -n "$OVERPASS_LOG_DIR" ]]; then
   if ! [[ -d "$OVERPASS_LOG_DIR" && -w "$OVERPASS_LOG_DIR" ]]; then
-    message "ERROR: OVERPASS_LOG_DIR '$OVERPASS_LOG_DIR' is not a writeable directory"
+    error "OVERPASS_LOG_DIR '$OVERPASS_LOG_DIR' is not a writeable directory"
     usage
     exit 1
   fi
@@ -273,50 +300,81 @@ if [[ -n "$OVERPASS_LOG_DIR" ]]; then
 fi
 
 if [[ ! "$DISPATCHER_BASE_SPACE" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: DISPATCHER_BASE_SPACE must be a positive integer, got: '$DISPATCHER_BASE_SPACE'"
+  error "DISPATCHER_BASE_SPACE must be a positive integer, got: '$DISPATCHER_BASE_SPACE'"
   usage
   exit 1
 fi
 
 if [[ ! "$DISPATCHER_AREAS_SPACE" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: DISPATCHER_AREAS_SPACE must be a positive integer, got: '$DISPATCHER_AREAS_SPACE'"
+  error "DISPATCHER_AREAS_SPACE must be a positive integer, got: '$DISPATCHER_AREAS_SPACE'"
   usage
   exit 1
 fi
 
 if [[ ! "$DISPATCHER_BASE_TIME" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: DISPATCHER_BASE_TIME must be a positive integer, got: '$DISPATCHER_BASE_TIME'"
+  error "DISPATCHER_BASE_TIME must be a positive integer, got: '$DISPATCHER_BASE_TIME'"
   usage
   exit 1
 fi
 
 if [[ ! "$DISPATCHER_AREAS_TIME" =~ ^[1-9][0-9]*$ ]]; then
-  message "ERROR: DISPATCHER_AREAS_TIME must be a positive integer, got: '$DISPATCHER_AREAS_TIME'"
+  error "DISPATCHER_AREAS_TIME must be a positive integer, got: '$DISPATCHER_AREAS_TIME'"
   usage
   exit 1
 fi
 
-if [[ ! "$DISPATCHER_RATE_LIMIT" =~ ^[0-9]+$ ]]; then
-  message "ERROR: DISPATCHER_RATE_LIMIT must be a non-negative integer, got: '$DISPATCHER_RATE_LIMIT'"
+if [[ ! "$DISPATCHER_RATE_LIMIT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  error "DISPATCHER_RATE_LIMIT must be a non-negative integer, got: '$DISPATCHER_RATE_LIMIT'"
   usage
   exit 1
 fi
 
 if [[ "$DISPATCHER_ALLOW_DUPLICATE_QUERIES" != "yes" && "$DISPATCHER_ALLOW_DUPLICATE_QUERIES" != "no" ]]; then
-  message "ERROR: DISPATCHER_ALLOW_DUPLICATE_QUERIES must be 'yes' or 'no', got: '$DISPATCHER_ALLOW_DUPLICATE_QUERIES'"
+  error "DISPATCHER_ALLOW_DUPLICATE_QUERIES must be 'yes' or 'no', got: '$DISPATCHER_ALLOW_DUPLICATE_QUERIES'"
   usage
   exit 1
 fi
 
 if [[ "$DISPATCHER_LIMIT_CLIENT_ZERO" != "yes" && "$DISPATCHER_LIMIT_CLIENT_ZERO" != "no" ]]; then
-  message "ERROR: DISPATCHER_LIMIT_CLIENT_ZERO must be 'yes' or 'no', got: '$DISPATCHER_LIMIT_CLIENT_ZERO'"
+  error "DISPATCHER_LIMIT_CLIENT_ZERO must be 'yes' or 'no', got: '$DISPATCHER_LIMIT_CLIENT_ZERO'"
   usage
   exit 1
 fi
 
+if [[ ! "$FETCH_OSC_CONNECT_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+  error "FETCH_OSC_CONNECT_TIMEOUT must be a positive integer, got: '$FETCH_OSC_CONNECT_TIMEOUT'"
+  usage
+  exit 1
+fi
+
+if [[ ! "$FETCH_OSC_KEEPALIVE_TIME" =~ ^[1-9][0-9]*$ ]]; then
+  error "FETCH_OSC_KEEPALIVE_TIME must be a positive integer, got: '$FETCH_OSC_KEEPALIVE_TIME'"
+  usage
+  exit 1
+fi
+
+if [[ ! "$FETCH_OSC_SPEED_LIMIT" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  error "FETCH_OSC_SPEED_LIMIT must be a non-negative integer, got: '$FETCH_OSC_SPEED_LIMIT'"
+  usage
+  exit 1
+fi
+
+if [[ ! "$FETCH_OSC_SPEED_TIME" =~ ^[1-9][0-9]*$ ]]; then
+  error "FETCH_OSC_SPEED_TIME must be a positive integer, got: '$FETCH_OSC_SPEED_TIME'"
+  usage
+  exit 1
+fi
+
+# curl treats --speed-limit 0 as 1 byte/sec when --speed-time is set, so omit
+# both flags to disable the check
+SPEED_FLAGS=()
+if (( FETCH_OSC_SPEED_LIMIT > 0 )); then
+  SPEED_FLAGS=(--speed-limit "$FETCH_OSC_SPEED_LIMIT" --speed-time "$FETCH_OSC_SPEED_TIME")
+fi
+
 MIN_FREE_DISK_PERCENT=${OVERPASS_MIN_FREE_DISK_PERCENT:-5}
-if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^[0-9]+$ || $MIN_FREE_DISK_PERCENT -ge 100 ]]; then
-  message "ERROR: OVERPASS_MIN_FREE_DISK_PERCENT must be an integer from 0 to 99 (got: $MIN_FREE_DISK_PERCENT)"
+if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^(0|[1-9][0-9]*)$ ]] || (( MIN_FREE_DISK_PERCENT >= 100 )); then
+  error "OVERPASS_MIN_FREE_DISK_PERCENT must be an integer from 0 to 99, got: '$MIN_FREE_DISK_PERCENT'"
   usage
   exit 1
 fi
@@ -328,57 +386,84 @@ else
   message "WARNING: logrotate not found, log files will not be rotated"
 fi
 
+if ! command -v curl > /dev/null 2>&1; then
+  error "curl is not available"
+  exit 1
+fi
+
+if ! DATE_CHECK=$(date -d "Wed, 21 Oct 2015 07:28:00 GMT" +%s 2>/dev/null) || (( DATE_CHECK != 1445412480 )); then
+  error "The 'date' command on this system cannot parse HTTP dates (e.g., 'Wed, 21 Oct 2015 07:28:00 GMT') used in Last-Modified headers."
+  error "Update your system packages, install GNU date, or use the Docker container instead."
+  exit 1
+fi
+
 # ============================================================================
 # DATABASE STATE DETECTION
 # ============================================================================
 
-# Detect the meta mode of the database by checking for characteristic files
-# Returns: "no", "yes", or "attic" via stdout
-# Returns 1 if base files are missing (database not initialized)
-detect_database_meta_state()
-{
-  # Check for attic files (most specific check first)
-  if [[ -f "$OVERPASS_DB_DIR/nodes_attic.bin" && -f "$OVERPASS_DB_DIR/node_changelog.bin" && -f "$OVERPASS_DB_DIR/ways_attic.bin" ]]; then
-    echo "attic"
-    return 0
+# Print the meta mode of the database in directory $1: no, yes or attic.
+# Return 1 and print nothing if nodes.bin, ways.bin or relations.bin is
+# missing. Return 2 if $1 is not a directory.
+detect_database_meta_state() {
+  local DIR="$1"
+  local TRUNK
+
+  if [[ ! -d "$DIR" ]]; then
+    error "detect_database_meta_state: not a directory: '$DIR'"
+    return 2
   fi
 
-  # Check for meta files
-  if [[ -f "$OVERPASS_DB_DIR/nodes_meta.bin" && -f "$OVERPASS_DB_DIR/ways_meta.bin" && -f "$OVERPASS_DB_DIR/user_data.bin" ]]; then
-    echo "yes"
-    return 0
-  fi
+  for TRUNK in nodes ways relations; do
+    [[ -f "$DIR/$TRUNK.bin" ]] || return 1
+  done
 
-  # No meta or attic files found - verify base files exist
-  if [[ ! -f "$OVERPASS_DB_DIR/nodes.bin" || ! -f "$OVERPASS_DB_DIR/ways.bin" || ! -f "$OVERPASS_DB_DIR/relations.bin" ]]; then
-    return 1
-  fi
+  local ATTIC_TRUNKS=(
+    nodes_attic nodes_attic_undeleted node_attic_indexes
+    node_tags_local_attic node_tags_global_attic node_frequent_tags_attic
+    nodes_meta_attic node_changelog
+    ways_attic ways_attic_undeleted way_attic_indexes
+    way_tags_local_attic way_tags_global_attic way_frequent_tags_attic
+    ways_meta_attic way_changelog
+    relations_attic relations_attic_undeleted relation_attic_indexes
+    relation_tags_local_attic relation_tags_global_attic
+    relation_frequent_tags_attic relations_meta_attic relation_changelog
+  )
+  local META_TRUNKS=(
+    user_data user_indices nodes_meta ways_meta relations_meta
+  )
 
+  for TRUNK in "${ATTIC_TRUNKS[@]}"; do
+    if [[ -f "$DIR/$TRUNK.bin" ]]; then
+      echo "attic"
+      return 0
+    fi
+  done
+  for TRUNK in "${META_TRUNKS[@]}"; do
+    if [[ -f "$DIR/$TRUNK.bin" ]]; then
+      echo "yes"
+      return 0
+    fi
+  done
   echo "no"
-  return 0
 }
 
 # Validate that user-specified meta mode matches database state
-validate_meta_mode()
-{
+validate_meta_mode() {
   # Detect actual database state
   local DB_STATE
-  if ! DB_STATE=$(detect_database_meta_state); then
-    message "ERROR: Database directory does not contain required base files (nodes.bin, ways.bin, relations.bin)"
-    message "The database may not be properly initialized"
-    message "See README.md for initialization instructions"
+  if ! DB_STATE=$(detect_database_meta_state "$OVERPASS_DB_DIR"); then
+    error "Database directory does not contain required base files (nodes.bin, ways.bin, relations.bin). The database may not be properly initialized. See README.md for initialization instructions"
     exit 1
   fi
 
   # Compare user mode with database state
   if [[ "$OVERPASS_META_MODE" != "$DB_STATE" ]]; then
-    message "ERROR: Meta mode mismatch. Argument: --meta=$OVERPASS_META_MODE; Database: --meta=$DB_STATE"
+    error "Meta mode mismatch. Argument: --meta=$OVERPASS_META_MODE; Database: --meta=$DB_STATE"
     exit 1
   fi
 }
 
-delete_stale_socket_files()
-{
+delete_stale_socket_files() {
   # if $OVERPASS_SOCKET_DIR/osm3s_osm_base exists, warn about a possible uncontrolled shutdown and database corruption and delete the file
   if [[ -S "$OVERPASS_SOCKET_DIR/osm3s_osm_base" ]]; then
     message "WARNING: Stale socket file detected: $OVERPASS_SOCKET_DIR/osm3s_osm_base"
@@ -400,8 +485,8 @@ delete_stale_socket_files()
 # UPDATE FREQUENCY DETECTION
 # ============================================================================
 
-get_path() {
-  printf '%03d/%03d/%03d' \
+get_replicate_path() {
+  printf '%03u/%03u/%03u' \
     $(( $1 / 1000000 )) \
     $(( ($1 / 1000) % 1000 )) \
     $(( $1 % 1000 ))
@@ -409,7 +494,14 @@ get_path() {
 
 get_last_modified() {
   local LAST_MODIFIED
-  LAST_MODIFIED=$(curl -sIL "$1" \
+  LAST_MODIFIED=$(curl -fsSIL \
+      --keepalive-time "$FETCH_OSC_KEEPALIVE_TIME" \
+      --connect-timeout "$FETCH_OSC_CONNECT_TIMEOUT" \
+      "${SPEED_FLAGS[@]}" \
+      --retry 3 \
+      --retry-delay 5 \
+      --retry-all-errors \
+      "$1" \
     | grep -i '^last-modified:' | tail -1 | tr -d '\r' | sed 's/^[^:]*: //')
   [[ -n "$LAST_MODIFIED" ]] || return 1
   date -d "$LAST_MODIFIED" +%s
@@ -419,30 +511,42 @@ get_last_modified() {
 # interval of Last-Modified times for three state files
 # Returns: "60", "3600", or "86400" via stdout
 # Returns 1 if the update frequency could not be determined
-detect_update_frequency()
-{
-  local CURRENT_SEQ LAST_MODIFIED_0 LAST_MODIFIED_1 LAST_MODIFIED_2 INTERVAL_1 INTERVAL_2 MEAN_INTERVAL
+detect_update_frequency() {
+  local STATE_TEXT CURRENT_SEQ LAST_MODIFIED_0 LAST_MODIFIED_1 LAST_MODIFIED_2 INTERVAL_1 INTERVAL_2 MEAN_INTERVAL
 
-  CURRENT_SEQ=$(curl -sL "${OVERPASS_DIFF_URL%/}/state.txt" \
-    | grep '^sequenceNumber=' | cut -d= -f2 | tr -d '\r')
-  if [[ ! "$CURRENT_SEQ" =~ ^[1-9][0-9]*$ ]]; then
-    message "ERROR: Failed to read sequence number from ${OVERPASS_DIFF_URL%/}/state.txt"
+  if ! STATE_TEXT=$(curl -fsSL \
+      --keepalive-time "$FETCH_OSC_KEEPALIVE_TIME" \
+      --connect-timeout "$FETCH_OSC_CONNECT_TIMEOUT" \
+      "${SPEED_FLAGS[@]}" \
+      --retry 3 \
+      --retry-delay 5 \
+      --retry-all-errors \
+      "${OVERPASS_DIFF_URL%/}/state.txt"); then
+    error "Failed to download ${OVERPASS_DIFF_URL%/}/state.txt"
     return 1
   fi
 
-  LAST_MODIFIED_0=$(get_last_modified "${OVERPASS_DIFF_URL%/}/$(get_path "$CURRENT_SEQ").state.txt") \
-    || { message "ERROR: Failed to get Last-Modified time for $(get_path "$CURRENT_SEQ").state.txt"; return 1; }
-  LAST_MODIFIED_1=$(get_last_modified "${OVERPASS_DIFF_URL%/}/$(get_path "$((CURRENT_SEQ - 1))").state.txt") \
-    || { message "ERROR: Failed to get Last-Modified time for $(get_path "$((CURRENT_SEQ - 1))").state.txt"; return 1; }
-  LAST_MODIFIED_2=$(get_last_modified "${OVERPASS_DIFF_URL%/}/$(get_path "$((CURRENT_SEQ - 2))").state.txt") \
-    || { message "ERROR: Failed to get Last-Modified time for $(get_path "$((CURRENT_SEQ - 2))").state.txt"; return 1; }
+  if ! grep -qE '^sequenceNumber=[1-9][0-9]*$' <<< "$STATE_TEXT" \
+      || ! grep -qE '^timestamp=[0-9\-]{10}T[0-9\\\:]{10}Z$' <<< "$STATE_TEXT"; then
+    error "Downloaded ${OVERPASS_DIFF_URL%/}/state.txt failed validation (may be HTML error page or corrupted data)"
+    return 1
+  fi
+
+  CURRENT_SEQ=$(grep -m 1 -E '^sequenceNumber=[1-9][0-9]*$' <<< "$STATE_TEXT" | cut -d= -f2)
+
+  LAST_MODIFIED_0=$(get_last_modified "${OVERPASS_DIFF_URL%/}/$(get_replicate_path "$CURRENT_SEQ").state.txt") \
+    || { error "Failed to get Last-Modified time for $(get_replicate_path "$CURRENT_SEQ").state.txt"; return 1; }
+  LAST_MODIFIED_1=$(get_last_modified "${OVERPASS_DIFF_URL%/}/$(get_replicate_path "$((CURRENT_SEQ - 1))").state.txt") \
+    || { error "Failed to get Last-Modified time for $(get_replicate_path "$((CURRENT_SEQ - 1))").state.txt"; return 1; }
+  LAST_MODIFIED_2=$(get_last_modified "${OVERPASS_DIFF_URL%/}/$(get_replicate_path "$((CURRENT_SEQ - 2))").state.txt") \
+    || { error "Failed to get Last-Modified time for $(get_replicate_path "$((CURRENT_SEQ - 2))").state.txt"; return 1; }
 
   INTERVAL_1=$(( LAST_MODIFIED_0 - LAST_MODIFIED_1 ))
   INTERVAL_2=$(( LAST_MODIFIED_1 - LAST_MODIFIED_2 ))
   MEAN_INTERVAL=$(( (INTERVAL_1 + INTERVAL_2) / 2 ))
 
-  if   [[ "$MEAN_INTERVAL" -lt 1800  ]]; then printf '%d' 60
-  elif [[ "$MEAN_INTERVAL" -lt 43200 ]]; then printf '%d' 3600
+  if   (( MEAN_INTERVAL < 1800 )); then printf '%d' 60
+  elif (( MEAN_INTERVAL < 43200 )); then printf '%d' 3600
   else                                        printf '%d' 86400
   fi
 
@@ -453,8 +557,7 @@ detect_update_frequency()
 # STARTUP
 # ============================================================================
 
-start_base_dispatcher()
-{
+start_base_dispatcher() {
   message "Starting base dispatcher"
   local META_FLAG=()
   if [[ $OVERPASS_META_MODE == "yes" ]]; then
@@ -479,8 +582,7 @@ start_base_dispatcher()
   message "Started base dispatcher (PID $DISPATCHER_BASE_PID)"
 }
 
-start_areas_dispatcher()
-{
+start_areas_dispatcher() {
   if [[ $AREAS == "yes" ]]; then
     message "Starting areas dispatcher"
     "$EXEC_DIR/dispatcher" --areas \
@@ -501,8 +603,7 @@ start_areas_dispatcher()
   fi
 }
 
-start_apply_osc()
-{
+start_apply_osc() {
   message "Starting apply_osc_to_db.sh"
   "$EXEC_DIR/apply_osc_to_db.sh" \
     "$OVERPASS_DIFF_DIR" \
@@ -515,8 +616,7 @@ start_apply_osc()
   message "Started apply_osc_to_db.sh (PID $APPLY_OSC_PID)"
 }
 
-start_fetch_osc()
-{
+start_fetch_osc() {
   message "Starting fetch_osc.sh"
   local FETCH_START_ID
   if [[ "$START_ID" == "auto" ]]; then
@@ -536,8 +636,7 @@ start_fetch_osc()
   message "Started fetch_osc.sh (PID $FETCH_OSC_PID)"
 }
 
-start_rules_loop()
-{
+start_rules_loop() {
   if [[ "$AREAS" == "yes" ]]; then
     message "Starting rules_loop.sh"
     "$EXEC_DIR/rules_loop.sh" \
@@ -552,9 +651,8 @@ start_rules_loop()
   fi
 }
 
-start_backup()
-{
-  if [[ "$BACKUP" == "yes" ]]; then
+start_backup() {
+  if [[ "$BACKUP" == "true" ]]; then
     message "Starting backup.sh"
     "$EXEC_DIR/backup.sh" \
       "$OVERPASS_BACKUP_DIR" \
@@ -572,33 +670,30 @@ start_backup()
 # SHUTDOWN
 # ============================================================================
 
-kill_child()
-{
+kill_child() {
   local CHILD_NAME="$1"
   local CHILD_PID="$2"
 
   kill "$CHILD_PID" 2>/dev/null
   local WAIT_COUNT=0
-  while kill -0 "$CHILD_PID" 2>/dev/null && [[ $WAIT_COUNT -lt 30 ]]; do
+  while kill -0 "$CHILD_PID" 2>/dev/null && (( WAIT_COUNT < 30 )); do
     sleep 1
-    ((++WAIT_COUNT))
+    (( ++WAIT_COUNT ))
   done
   if kill -0 "$CHILD_PID" 2>/dev/null; then
-    message "ERROR: Unable to forcefully terminate $CHILD_NAME, killing"
+    error "Unable to forcefully terminate $CHILD_NAME, killing"
     kill -9 "$CHILD_PID" 2>/dev/null
   fi
   wait "$CHILD_PID" 2>/dev/null
 }
 
-stop_base_dispatcher()
-{
+stop_base_dispatcher() {
   if [[ -n "$DISPATCHER_BASE_PID" ]] && kill -0 "$DISPATCHER_BASE_PID" 2>/dev/null; then
     message "Stopping base dispatcher"
     if "$EXEC_DIR/dispatcher" --osm-base --terminate; then
       wait "$DISPATCHER_BASE_PID"
     else
-      message "ERROR: Unable to safely terminate base dispatcher"
-      message "Check $OVERPASS_DB_DIR/base_dispatcher.out"
+      error "Unable to safely terminate base dispatcher. Check $OVERPASS_DB_DIR/base_dispatcher.out."
       message "Attempting to forcefully terminate base dispatcher"
       kill_child "base dispatcher" "$DISPATCHER_BASE_PID"
     fi
@@ -607,15 +702,13 @@ stop_base_dispatcher()
   DISPATCHER_BASE_PID=
 }
 
-stop_areas_dispatcher()
-{
+stop_areas_dispatcher() {
   if [[ -n "$DISPATCHER_AREAS_PID" ]] && kill -0 "$DISPATCHER_AREAS_PID" 2>/dev/null; then
     message "Stopping areas dispatcher"
     if "$EXEC_DIR/dispatcher" --areas --terminate; then
       wait "$DISPATCHER_AREAS_PID"
     else
-      message "ERROR: Unable to safely terminate areas dispatcher"
-      message "Check $OVERPASS_DB_DIR/areas_dispatcher.out"
+      error "Unable to safely terminate areas dispatcher. Check $OVERPASS_DB_DIR/areas_dispatcher.out."
       message "Attempting to forcefully terminate areas dispatcher"
       kill_child "areas dispatcher" "$DISPATCHER_AREAS_PID"
     fi
@@ -624,8 +717,7 @@ stop_areas_dispatcher()
   DISPATCHER_AREAS_PID=
 }
 
-stop_apply_osc()
-{
+stop_apply_osc() {
   if [[ -n "$APPLY_OSC_PID" ]] && kill -0 "$APPLY_OSC_PID" 2>/dev/null; then
     message "Stopping apply_osc_to_db.sh (attempting safe termination)"
     message "This may take some time while we wait for updates to finish"
@@ -636,8 +728,7 @@ stop_apply_osc()
   APPLY_OSC_PID=
 }
 
-stop_fetch_osc()
-{
+stop_fetch_osc() {
   if [[ -n "$FETCH_OSC_PID" ]] && kill -0 "$FETCH_OSC_PID" 2>/dev/null; then
     message "Stopping fetch_osc.sh"
     kill "$FETCH_OSC_PID" 2>/dev/null
@@ -647,8 +738,7 @@ stop_fetch_osc()
   FETCH_OSC_PID=
 }
 
-stop_rules_loop()
-{
+stop_rules_loop() {
   if [[ -n "$RULES_LOOP_PID" ]] && kill -0 "$RULES_LOOP_PID" 2>/dev/null; then
     message "Stopping rules_loop.sh"
     kill "$RULES_LOOP_PID" 2>/dev/null
@@ -658,8 +748,7 @@ stop_rules_loop()
   RULES_LOOP_PID=
 }
 
-stop_backup()
-{
+stop_backup() {
   if [[ -n "$BACKUP_PID" ]] && kill -0 "$BACKUP_PID" 2>/dev/null; then
     message "Stopping backup.sh"
     kill "$BACKUP_PID" 2>/dev/null
@@ -669,8 +758,7 @@ stop_backup()
   BACKUP_PID=
 }
 
-stop_overpass()
-{
+stop_overpass() {
   stop_apply_osc
   stop_fetch_osc
   stop_rules_loop
@@ -683,85 +771,72 @@ stop_overpass()
 # HEALTH CHECKS
 # ============================================================================
 
-check_base_dispatcher()
-{
+check_base_dispatcher() {
   local DB_DIR
   local EXIT_CODE
   DB_DIR=$("$EXEC_DIR/dispatcher" --show-dir)
   EXIT_CODE=$?
   DB_DIR="$(realpath "$DB_DIR")"
-  if [[ "$EXIT_CODE" -ne 0 || "$DB_DIR" != "$OVERPASS_DB_DIR" ]]; then
-    message "ERROR: base dispatcher is not running (exit: $EXIT_CODE, dir: $DB_DIR)"
-    message "Check $OVERPASS_DB_DIR/database.log and $OVERPASS_DB_DIR/base_dispatcher.out"
+  if (( EXIT_CODE != 0 )) || [[ "$DB_DIR" != "$OVERPASS_DB_DIR" ]]; then
+    error "base dispatcher is not running (exit: $EXIT_CODE, dir: $DB_DIR). Check $OVERPASS_DB_DIR/database.log and $OVERPASS_DB_DIR/base_dispatcher.out"
     return 1
   fi
   return 0
 }
 
-check_areas_dispatcher()
-{
+check_areas_dispatcher() {
   [[ "$AREAS" == "no" ]] && return 0
   local DB_DIR
   local EXIT_CODE
   DB_DIR=$("$EXEC_DIR/dispatcher" --areas --show-dir)
   EXIT_CODE=$?
   DB_DIR="$(realpath "$DB_DIR")"
-  if [[ "$EXIT_CODE" -ne 0 || "$DB_DIR" != "$OVERPASS_DB_DIR" ]]; then
-    message "ERROR: areas dispatcher is not running (exit: $EXIT_CODE, dir: $DB_DIR)"
-    message "Check $OVERPASS_DB_DIR/areas_dispatcher.out"
+  if (( EXIT_CODE != 0 )) || [[ "$DB_DIR" != "$OVERPASS_DB_DIR" ]]; then
+    error "areas dispatcher is not running (exit: $EXIT_CODE, dir: $DB_DIR). Check $OVERPASS_DB_DIR/areas_dispatcher.out."
     return 1
   fi
   return 0
 }
 
-check_apply_osc()
-{
+check_apply_osc() {
   if [[ -n "$APPLY_OSC_PID" ]] && kill -0 "$APPLY_OSC_PID" 2>/dev/null; then
     return 0
   else
-    message "ERROR: apply_osc_to_db.sh is not running (PID $APPLY_OSC_PID)"
-    message "Check $OVERPASS_DB_DIR/apply_osc_to_db.log and $OVERPASS_DB_DIR/apply_osc_to_db.out"
+    error "apply_osc_to_db.sh is not running (PID $APPLY_OSC_PID). Check $OVERPASS_DB_DIR/apply_osc_to_db.log and $OVERPASS_DB_DIR/apply_osc_to_db.out"
     return 1
   fi
 }
 
-check_fetch_osc()
-{
+check_fetch_osc() {
   if [[ -n "$FETCH_OSC_PID" ]] && kill -0 "$FETCH_OSC_PID" 2>/dev/null; then
     return 0
   else
-    message "ERROR: fetch_osc.sh is not running (PID $FETCH_OSC_PID)"
-    message "Check $OVERPASS_DIFF_DIR/fetch_osc.log and $OVERPASS_DIFF_DIR/fetch_osc.out"
+    error "fetch_osc.sh is not running (PID $FETCH_OSC_PID). Check $OVERPASS_DIFF_DIR/fetch_osc.log and $OVERPASS_DIFF_DIR/fetch_osc.out"
     return 1
   fi
 }
 
-check_rules_loop()
-{
+check_rules_loop() {
   [[ "$AREAS" == "no" ]] && return 0
   if [[ -n "$RULES_LOOP_PID" ]] && kill -0 "$RULES_LOOP_PID" 2>/dev/null; then
     return 0
   else
-    message "ERROR: rules_loop.sh is not running (PID $RULES_LOOP_PID)"
-    message "Check $OVERPASS_DB_DIR/rules_loop.log and $OVERPASS_DB_DIR/rules_loop.out"
+    error "rules_loop.sh is not running (PID $RULES_LOOP_PID). Check $OVERPASS_DB_DIR/rules_loop.log and $OVERPASS_DB_DIR/rules_loop.out."
     return 1
   fi
 }
 
-check_backup()
-{
-  [[ "$BACKUP" == "no" ]] && return 0
+check_backup() {
+  [[ "$BACKUP" == "false" ]] && return 0
   if [[ -n "$BACKUP_PID" ]] && kill -0 "$BACKUP_PID" 2>/dev/null; then
     return 0
   else
-    message "ERROR: backup.sh is not running (PID $BACKUP_PID)"
-    message "Check $OVERPASS_DB_DIR/backup.log and $OVERPASS_DB_DIR/backup.out"
+    error "backup.sh is not running (PID $BACKUP_PID). Check $OVERPASS_DB_DIR/backup.log and $OVERPASS_DB_DIR/backup.out"
     return 1
   fi
 }
 
-check_overpass()
-{
+check_overpass() {
   if check_backup && check_rules_loop && \
     check_fetch_osc && check_apply_osc && \
     check_areas_dispatcher && check_base_dispatcher; then
@@ -770,8 +845,7 @@ check_overpass()
   return 1
 }
 
-is_overpass_process()
-{
+is_overpass_process() {
   local pid="$1"
   local cmdline
   [[ "$(readlink "/proc/$pid/exe" 2>/dev/null)" == "$EXEC_DIR/"* ]] && return 0
@@ -780,8 +854,7 @@ is_overpass_process()
   return 1
 }
 
-check_lock_files()
-{
+check_lock_files() {
   local LOCK_FILES=("$OVERPASS_DB_DIR/osm_base_shadow.lock")
   if [[ "$AREAS" == "yes" ]]; then
     LOCK_FILES+=("$OVERPASS_DB_DIR/areas_shadow.lock")
@@ -807,22 +880,21 @@ check_lock_files()
       is_overpass_process "$PID" && continue
     fi
 
-    message "ERROR: Orphaned lock file detected: $LOCK_FILE (PID: $PID)"
+    error "Orphaned lock file detected: $LOCK_FILE (PID: $PID)"
     return 1
   done
 
   return 0
 }
 
-check_disk_space()
-{
+check_disk_space() {
   [[ -z "$OVERPASS_LOG_DIR" ]] && return 0
 
   local USED_PCT FREE_PCT
   USED_PCT=$(df --output=pcent "$OVERPASS_LOG_DIR" | tail -1 | tr -d ' %')
   FREE_PCT=$(( 100 - USED_PCT ))
-  if [[ $FREE_PCT -lt $MIN_FREE_DISK_PERCENT ]]; then
-    message "ERROR: Insufficient free disk space on log filesystem: ${FREE_PCT}% free (minimum: ${MIN_FREE_DISK_PERCENT}%)"
+  if (( FREE_PCT < MIN_FREE_DISK_PERCENT )); then
+    error "Insufficient free disk space on log filesystem: ${FREE_PCT}% free (minimum: ${MIN_FREE_DISK_PERCENT}%)"
     return 1
   fi
   return 0
@@ -832,8 +904,7 @@ check_disk_space()
 # LOG ROTATION
 # ============================================================================
 
-generate_logrotate_config()
-{
+generate_logrotate_config() {
   cat > "$OVERPASS_DB_DIR/logrotate.conf" <<EOF
 $OVERPASS_DB_DIR/*.log $OVERPASS_DB_DIR/*.out $OVERPASS_DIFF_DIR/*.log $OVERPASS_DIFF_DIR/*.out {
     daily
@@ -867,9 +938,9 @@ EOF
 # SIGNAL HANDLERS
 # ============================================================================
 
-shutdown()
-{
+shutdown() {
   local EXIT_CODE=$1
+  trap '' SIGTERM SIGINT SIGHUP
   message "Shutdown signal received, cleaning up..."
 
   stop_overpass
@@ -906,14 +977,21 @@ message "DISPATCHER_BASE_TIME               $DISPATCHER_BASE_TIME seconds"
 message "DISPATCHER_AREAS_TIME              $DISPATCHER_AREAS_TIME seconds"
 message "DISPATCHER_RATE_LIMIT              $DISPATCHER_RATE_LIMIT"
 message "DISPATCHER_ALLOW_DUPLICATE_QUERIES $DISPATCHER_ALLOW_DUPLICATE_QUERIES"
+message "FETCH_OSC_CONNECT_TIMEOUT          $FETCH_OSC_CONNECT_TIMEOUT"
+message "FETCH_OSC_KEEPALIVE_TIME           $FETCH_OSC_KEEPALIVE_TIME"
+message "FETCH_OSC_SPEED_LIMIT              $FETCH_OSC_SPEED_LIMIT"
+message "FETCH_OSC_SPEED_TIME               $FETCH_OSC_SPEED_TIME"
 message "-----------------------------------"
 
 validate_meta_mode
 
 delete_stale_socket_files
 
-if ! OVERPASS_UPDATE_FREQUENCY=$(detect_update_frequency); then
-  message "ERROR: Unable to detect update frequency from $OVERPASS_DIFF_URL"
+if [[ -n "$OVERPASS_UPDATE_FREQUENCY" ]]; then
+  message "Using configured update frequency: ${OVERPASS_UPDATE_FREQUENCY}s"
+  export OVERPASS_UPDATE_FREQUENCY
+elif ! OVERPASS_UPDATE_FREQUENCY=$(detect_update_frequency); then
+  error "Unable to detect update frequency from $OVERPASS_DIFF_URL"
   exit 1
 else
   message "Detected update frequency: ${OVERPASS_UPDATE_FREQUENCY}s"
@@ -925,8 +1003,7 @@ generate_logrotate_config
 start_base_dispatcher
 
 if ! check_base_dispatcher; then
-  message "ERROR: Unable to start base dispatcher"
-  message "Check $OVERPASS_DB_DIR/database.log and $OVERPASS_DB_DIR/base_dispatcher.out"
+  error "Unable to start base dispatcher. Check $OVERPASS_DB_DIR/database.log and $OVERPASS_DB_DIR/base_dispatcher.out."
   stop_overpass
   exit 1
 fi
@@ -934,8 +1011,7 @@ fi
 start_areas_dispatcher
 
 if ! check_areas_dispatcher; then
-  message "ERROR: Unable to start areas dispatcher"
-  message "Check $OVERPASS_DB_DIR/areas_dispatcher.out"
+  error "Unable to start areas dispatcher. Check $OVERPASS_DB_DIR/areas_dispatcher.out."
   stop_overpass
   exit 1
 fi
@@ -943,8 +1019,7 @@ fi
 start_apply_osc
 
 if ! check_apply_osc; then
-  message "ERROR: Unable to start apply_osc_to_db.sh"
-  message "Check $OVERPASS_DB_DIR/apply_osc_to_db.log and $OVERPASS_DB_DIR/apply_osc_to_db.out"
+  error "Unable to start apply_osc_to_db.sh. Check $OVERPASS_DB_DIR/apply_osc_to_db.log and $OVERPASS_DB_DIR/apply_osc_to_db.out."
   stop_overpass
   exit 1
 fi
@@ -952,8 +1027,7 @@ fi
 start_fetch_osc
 
 if ! check_fetch_osc; then
-  message "ERROR: Unable to start fetch_osc.sh"
-  message "Check $OVERPASS_DIFF_DIR/fetch_osc.log and $OVERPASS_DIFF_DIR/fetch_osc.out"
+  error "Unable to start fetch_osc.sh. Check $OVERPASS_DIFF_DIR/fetch_osc.log and $OVERPASS_DIFF_DIR/fetch_osc.out."
   stop_overpass
   exit 1
 fi
@@ -961,8 +1035,7 @@ fi
 start_rules_loop
 
 if ! check_rules_loop; then
-  message "ERROR: Unable to start rules_loop.sh"
-  message "Check $OVERPASS_DB_DIR/rules_loop.log and $OVERPASS_DB_DIR/rules_loop.out"
+  error "Unable to start rules_loop.sh. Check $OVERPASS_DB_DIR/rules_loop.log and $OVERPASS_DB_DIR/rules_loop.out."
   stop_overpass
   exit 1
 fi
@@ -970,8 +1043,7 @@ fi
 start_backup
 
 if ! check_backup; then
-  message "ERROR: Unable to start backup.sh"
-  message "Check $OVERPASS_DB_DIR/backup.log and $OVERPASS_DB_DIR/backup.out"
+  error "Unable to start backup.sh. Check $OVERPASS_DB_DIR/backup.log and $OVERPASS_DB_DIR/backup.out."
   stop_overpass
   exit 1
 fi
@@ -980,7 +1052,7 @@ message "Checking startup ..."
 if check_overpass; then
   message "Startup complete"
 else
-  message "ERROR: Startup failed, shutting down"
+  error "Startup failed, shutting down"
   stop_overpass
   exit 1
 fi
@@ -993,10 +1065,10 @@ NOW=$(date +%s)
 LAST_HEALTH_MESSAGE="$NOW"
 LAST_CLEANUP=0
 if [[ -n "$OVERPASS_STALL_MULTIPLIER" ]]; then
-  STALL_DETECTION="yes"
+  STALL_DETECTION=true
   STALL_THRESHOLD=$(( OVERPASS_UPDATE_FREQUENCY * OVERPASS_STALL_MULTIPLIER ))
 else
-  STALL_DETECTION="no"
+  STALL_DETECTION=false
 fi
 CLEANUP_THRESHOLD=$(( OVERPASS_CLEANUP_INTERVAL * 3600 ))
 CLEANUP_KEEP_COUNT=$(( OVERPASS_CLEANUP_KEEP_HOURS * 3600 / OVERPASS_UPDATE_FREQUENCY ))
@@ -1008,13 +1080,13 @@ while true; do
   NOW=$(date +%s)
 
   if ! check_overpass; then
-    message "ERROR: Health check failed, shutting down"
+    error "Health check failed, shutting down"
     stop_overpass
     exit 1
   fi
 
   if ! check_disk_space; then
-    message "ERROR: Disk space check failed, shutting down"
+    error "Disk space check failed, shutting down"
     stop_overpass
     exit 1
   fi
@@ -1025,7 +1097,7 @@ while true; do
 
   REPLICATE_ID_TIMESTAMP=$(stat -c %Y "$OVERPASS_DB_DIR/replicate_id" 2>/dev/null)
   if [[ -n "$REPLICATE_ID_TIMESTAMP" ]]; then
-    if [[ "$STALL_DETECTION" == "yes" ]] && (( NOW - REPLICATE_ID_TIMESTAMP > STALL_THRESHOLD )); then
+    if [[ "$STALL_DETECTION" == "true" ]] && (( NOW - REPLICATE_ID_TIMESTAMP > STALL_THRESHOLD )); then
       message "WARNING: Database has not advanced in $(( NOW - REPLICATE_ID_TIMESTAMP ))s (threshold: ${STALL_THRESHOLD}s)"
     fi
   fi

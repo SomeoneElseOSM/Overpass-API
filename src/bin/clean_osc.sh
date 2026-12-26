@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 
-# Copyright 2008, 2009, 2010, 2011, 2012, 2013, 2014, 2015, 2016, 2017, 2018 Roland Olbricht et al.
-# With improvements in 2025, 2026 by Kai Johnson
+# Copyright 2025, 2026 Kai Johnson
 #
 # This file is part of Overpass_API.
 #
@@ -24,22 +23,23 @@
 #          reclaim disk space while keeping files needed for apply process
 # ============================================================================
 
-usage()
-{
-  echo "Usage: $0 db_dir diff_dir keep_count"
-  echo "       $0 --all diff_dir"
-  echo ""
-  echo "  db_dir:      Database directory (contains replicate_id file)"
-  echo "  diff_dir:    Directory containing downloaded OSC files"
-  echo "  keep_count:  Number of additional files to keep beyond database state"
-  echo ""
-  echo "  --all:       Delete ALL downloaded OSC files (for recovery scenarios)"
-  echo ""
-  echo "This script removes .osc.gz and .state.txt files older than the current"
-  echo "database state minus keep_count, helping to reclaim disk space."
-  echo ""
-  echo "The --all flag is used for recovery scenarios where you want to delete"
-  echo "all downloaded files and start fresh."
+usage() {
+  cat >&2 << EOF
+Usage: $0 db_dir diff_dir keep_count
+       $0 --all diff_dir
+
+  db_dir:      Database directory (contains replicate_id file)
+  diff_dir:    Directory containing downloaded OSC files
+  keep_count:  Number of additional files to keep beyond database state
+
+  --all:       Delete ALL downloaded OSC files (for recovery scenarios)
+
+This script removes .osc.gz and .state.txt files older than the current
+database state minus keep_count, helping to reclaim disk space.
+
+The --all flag is used for recovery scenarios where you want to delete
+all downloaded files and start fresh.
+EOF
 }
 
 # ============================================================================
@@ -62,23 +62,23 @@ fi
 # Validate DB_DIR (skip if in --all mode)
 if [[ "$ALL_MODE" == "false" ]]; then
   if [[ -z "$DB_DIR" ]]; then
-    echo "ERROR: Database directory parameter is required"
+    echo "ERROR: Database directory parameter is required" >&2
     usage
     exit 1
   fi
 
   if [[ ! -e "$DB_DIR" ]]; then
-    echo "ERROR: Database directory '$DB_DIR' does not exist"
+    echo "ERROR: Database directory '$DB_DIR' does not exist" >&2
     exit 1
   fi
 
   if [[ ! -d "$DB_DIR" ]]; then
-    echo "ERROR: '$DB_DIR' exists but is not a directory"
+    echo "ERROR: '$DB_DIR' exists but is not a directory" >&2
     exit 1
   fi
 
   if [[ ! -r "$DB_DIR" ]]; then
-    echo "ERROR: Database directory '$DB_DIR' is not readable (check permissions)"
+    echo "ERROR: Database directory '$DB_DIR' is not readable (check permissions)" >&2
     exit 1
   fi
 
@@ -90,83 +90,78 @@ fi
 
 # Validate LOCAL_DIR
 if [[ -z "$LOCAL_DIR" ]]; then
-  echo "ERROR: Local directory parameter is required"
+  echo "ERROR: Local directory parameter is required" >&2
   usage
   exit 1
 fi
 
 if [[ ! -e "$LOCAL_DIR" ]]; then
-  echo "ERROR: Local directory '$LOCAL_DIR' does not exist"
+  echo "ERROR: Local directory '$LOCAL_DIR' does not exist" >&2
   exit 1
 fi
 
 if [[ ! -d "$LOCAL_DIR" ]]; then
-  echo "ERROR: '$LOCAL_DIR' exists but is not a directory"
+  echo "ERROR: '$LOCAL_DIR' exists but is not a directory" >&2
   exit 1
 fi
 
 if [[ ! -r "$LOCAL_DIR" ]]; then
-  echo "ERROR: Local directory '$LOCAL_DIR' is not readable (check permissions)"
+  echo "ERROR: Local directory '$LOCAL_DIR' is not readable (check permissions)" >&2
   exit 1
 fi
 
 if [[ ! -w "$LOCAL_DIR" ]]; then
-  echo "ERROR: Local directory '$LOCAL_DIR' is not writable (check permissions)"
+  echo "ERROR: Local directory '$LOCAL_DIR' is not writable (check permissions)" >&2
   exit 1
 fi
 
 LOCAL_DIR="$(realpath "$LOCAL_DIR")"
 
-# Validate KEEP_COUNT
-if [[ ! "$KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
-  echo "ERROR: keep_count must be a positive integer, got: '$KEEP_COUNT'"
-  usage
-  exit 1
+# Validate KEEP_COUNT (skip if in --all mode)
+if [[ "$ALL_MODE" == "false" ]]; then
+  if [[ ! "$KEEP_COUNT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: Invalid keep_count '$KEEP_COUNT': must be a positive integer" >&2
+    usage
+    exit 1
+  fi
 fi
 
 # ============================================================================
 # LOGGING
 # ============================================================================
 
-log_message()
-{
+log_message() {
   echo "$(date -u '+%F %T'): $1"
 }
 
-log_error()
-{
-  echo "$(date -u '+%F %T'): ERROR: $1"
+log_error() {
+  echo "$(date -u '+%F %T'): ERROR: $1" >&2
 }
 
 # ============================================================================
 # STATE READING
 # ============================================================================
 
-read_current_state()
-{
+read_current_state() {
   local STATE_PATH="$STATE_FILE"
 
   if [[ ! -e "$STATE_PATH" ]]; then
     log_error "State file '$STATE_PATH' does not exist"
-    echo "0"
     return 1
   fi
 
   if [[ ! -f "$STATE_PATH" ]]; then
     log_error "State file '$STATE_PATH' exists but is not a regular file"
-    echo "0"
     return 1
   fi
 
   if [[ ! -r "$STATE_PATH" ]]; then
     log_error "State file '$STATE_PATH' is not readable (check permissions)"
-    echo "0"
     return 1
   fi
 
   if [[ ! -s "$STATE_PATH" ]]; then
     log_error "State file '$STATE_PATH' is empty"
-    echo "0"
     return 1
   fi
 
@@ -175,14 +170,12 @@ read_current_state()
 
   if [[ -z "$STATE_VALUE" ]]; then
     log_error "Failed to read state file '$STATE_PATH'"
-    echo "0"
     return 1
   fi
 
-  # Validate that it's a number
-  if ! [[ "$STATE_VALUE" =~ ^[0-9]+$ ]]; then
+  # Validate that it's a positive number without leading zeros
+  if ! [[ "$STATE_VALUE" =~ ^[1-9][0-9]*$ ]]; then
     log_error "State file '$STATE_PATH' contains invalid data: '$STATE_VALUE'"
-    echo "0"
     return 1
   fi
 
@@ -194,8 +187,7 @@ read_current_state()
 # CLEANUP LOGIC
 # ============================================================================
 
-cleanup_all_files()
-{
+cleanup_all_files() {
   log_message "Deleting ALL OSC files (recovery mode)"
 
   local CLEANED_FILES=0
@@ -225,13 +217,12 @@ cleanup_all_files()
   return 0
 }
 
-cleanup_old_files()
-{
+cleanup_old_files() {
   local CURRENT_STATE="$1"
   local CLEANUP_THRESHOLD
   CLEANUP_THRESHOLD=$(( CURRENT_STATE - KEEP_COUNT ))
 
-  if [[ $CLEANUP_THRESHOLD -le 0 ]]; then
+  if (( CLEANUP_THRESHOLD <= 0 )); then
     log_message "Cleanup threshold is $CLEANUP_THRESHOLD, nothing to clean"
     return 0
   fi
@@ -292,7 +283,7 @@ cleanup_old_files()
         local FILE_ID=$(( 10#$DIGIT1 * 1000000 + 10#$DIGIT2 * 1000 + 10#$DIGIT3 ))
 
         # Delete if older than threshold
-        if [[ $FILE_ID -le $CLEANUP_THRESHOLD ]]; then
+        if (( FILE_ID <= CLEANUP_THRESHOLD )); then
           rm -f "$FILE"
           (( ++CLEANED_FILES ))
         fi
@@ -310,7 +301,7 @@ cleanup_old_files()
     fi
   done
 
-  if [[ $CLEANED_FILES -gt 0 ]]; then
+  if (( CLEANED_FILES > 0 )); then
     log_message "Cleaned up $CLEANED_FILES files and removed $CLEANED_DIRS empty directories"
   else
     log_message "No files needed cleaning"
@@ -348,13 +339,8 @@ log_message "-----------------------------------"
 CURRENT_STATE=$(read_current_state)
 READ_EXIT=$?
 
-if [[ $READ_EXIT -ne 0 ]]; then
+if (( READ_EXIT != 0 )); then
   log_error "Failed to read current database state"
-  exit 1
-fi
-
-if [[ $CURRENT_STATE -eq 0 ]]; then
-  log_error "Database state is 0, cannot determine what to clean"
   exit 1
 fi
 

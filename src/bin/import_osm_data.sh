@@ -4,11 +4,6 @@
 #
 # This file is part of Overpass_API.
 #
-# USAGE NOTE: This script downloads and imports a planet file or extract and
-# may run for many hours. Run it in the background to prevent interruption:
-#
-#   nohup ./import_osm_data.sh --db-dir=/opt/overpass/db --diff-dir=/opt/overpass/diff --diff-url=https://... &
-#
 # Overpass_API is free software: you can redistribute it and/or modify
 # it under the terms of the GNU Affero General Public License as
 # published by the Free Software Foundation, either version 3 of the
@@ -26,10 +21,14 @@
 # Script: import_osm_data.sh
 # Purpose: Downloads and imports an OSM planet file or extract into the
 #          Overpass database, then determines the correct replicate_id.
+# Note:    This script downloads and imports a planet file or extract and may
+#          run for many hours. Run it in the background to prevent
+#          interruption:
+#
+#            nohup ./import_osm_data.sh --db-dir=/opt/overpass/db --diff-dir=/opt/overpass/diff --diff-url=https://... &
 # ============================================================================
 
-usage()
-{
+usage() {
   cat << EOF
 Usage: $0 [options]
 
@@ -61,9 +60,12 @@ Supported file formats (detected from URL):
 EOF
 }
 
-message()
-{
+message() {
   echo "$(date -u '+%F %T'): $1"
+}
+
+error() {
+  echo "$(date -u '+%F %T'): ERROR: $1" >&2
 }
 
 # ============================================================================
@@ -88,7 +90,7 @@ PARSED=$(getopt \
   --options '' \
   --longoptions 'db-dir:,diff-dir:,data-source:,diff-url:,meta:,compression-method:,help' \
   --name "$0" \
-  -- "$@") || { usage; exit 1; }
+  -- "$@") || { usage >&2; exit 1; }
 
 eval set -- "$PARSED"
 
@@ -110,35 +112,50 @@ done
 # ============================================================================
 
 if [[ -z "$DB_DIR" ]]; then
-  message "ERROR: --db-dir is required (or set OVERPASS_DB_DIR)"
-  usage
+  error "--db-dir is required (or set OVERPASS_DB_DIR)"
+  usage >&2
   exit 1
 fi
 
 if [[ -z "$DIFF_DIR" ]]; then
-  message "ERROR: --diff-dir is required (or set OVERPASS_DIFF_DIR)"
-  usage
+  error "--diff-dir is required (or set OVERPASS_DIFF_DIR)"
+  usage >&2
   exit 1
 fi
 
+# Resolve both directories to absolute paths before first use. The script
+# changes directory later. The -m option allows directories that do not exist yet.
+DB_DIR="$(realpath -m "$DB_DIR")"
+DIFF_DIR="$(realpath -m "$DIFF_DIR")"
+
 if [[ -z "$REPLICATION_SOURCE" ]]; then
-  message "ERROR: --diff-url is required (or set OVERPASS_DIFF_URL)"
-  usage
+  error "--diff-url is required (or set OVERPASS_DIFF_URL)"
+  usage >&2
+  exit 1
+fi
+
+if [[ ! "$REPLICATION_SOURCE" =~ ^https?://[^[:space:]/]+[^[:space:]]*$ ]]; then
+  error "--diff-url must be an http:// or https:// URL, got: '$REPLICATION_SOURCE'"
+  exit 1
+fi
+
+if [[ ! "$DATA_SOURCE" =~ ^(https?|ftp)://[^[:space:]/]+[^[:space:]]*$ ]]; then
+  error "--data-source must be an http://, https:// or ftp:// URL, got: '$DATA_SOURCE'"
   exit 1
 fi
 
 if ! [[ "$META" =~ ^(yes|no|attic)$ ]]; then
-  message "ERROR: Invalid value for --meta: $META (expected yes, no, or attic)"
+  error "--meta must be 'yes', 'no', or 'attic', got: '$META'"
   exit 1
 fi
 
 if ! [[ "$COMPRESSION" =~ ^(no|gz|lz4)$ ]]; then
-  message "ERROR: Invalid value for --compression-method: $COMPRESSION (expected no, gz, or lz4)"
+  error "--compression-method must be 'no', 'gz', or 'lz4', got: '$COMPRESSION'"
   exit 1
 fi
 
-if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^[0-9]+$ || $MIN_FREE_DISK_PERCENT -ge 100 ]]; then
-  message "ERROR: Invalid value for OVERPASS_MIN_FREE_DISK_PERCENT: $MIN_FREE_DISK_PERCENT (expected integer 0-99)"
+if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^(0|[1-9][0-9]*)$ ]] || (( MIN_FREE_DISK_PERCENT >= 100 )); then
+  error "OVERPASS_MIN_FREE_DISK_PERCENT must be an integer from 0 to 99, got: '$MIN_FREE_DISK_PERCENT'"
   exit 1
 fi
 
@@ -147,10 +164,10 @@ fi
 # ============================================================================
 
 # Strip .torrent to get the actual file URL and name
-USE_TORRENT=0
+USE_TORRENT=false
 FILE_URL="$DATA_SOURCE"
 if [[ "$FILE_URL" == *.torrent ]]; then
-  USE_TORRENT=1
+  USE_TORRENT=true
   FILE_URL="${FILE_URL%.torrent}"
 fi
 
@@ -158,22 +175,21 @@ FILENAME=$(basename "$FILE_URL")
 MD5_URL="${FILE_URL}.md5"
 
 # Strip .bz2 to detect decompression requirement
-USE_BUNZIP2=0
+USE_BUNZIP2=false
 FORMAT_EXT="$FILENAME"
 if [[ "$FORMAT_EXT" == *.bz2 ]]; then
-  USE_BUNZIP2=1
+  USE_BUNZIP2=true
   FORMAT_EXT="${FORMAT_EXT%.bz2}"
 fi
 
 # Detect converter from remaining extension
-USE_OSMIUM=0
+USE_OSMIUM=false
 if [[ "$FORMAT_EXT" == *.pbf ]]; then
-  USE_OSMIUM=1
+  USE_OSMIUM=true
 elif [[ "$FORMAT_EXT" == *.osm ]]; then
   : # no conversion needed
 else
-  message "ERROR: Unrecognized file format in URL: $DATA_SOURCE"
-  message "       Expected .osm, .osm.bz2, .pbf, .osm.bz2.torrent, or .pbf.torrent"
+  error "Unrecognized file format in URL: $DATA_SOURCE - expected .osm, .osm.bz2, .pbf, .osm.bz2.torrent, or .pbf.torrent"
   exit 1
 fi
 
@@ -184,46 +200,86 @@ fi
 EXEC_DIR="$(dirname "$(realpath "$0")")"
 
 if [[ ! -x "$EXEC_DIR/update_database" ]]; then
-  message "ERROR: update_database not found in $EXEC_DIR"
+  error "update_database not found in $EXEC_DIR"
   exit 1
 fi
 
 if [[ ! -x "$EXEC_DIR/bisect_timestamp.sh" ]]; then
-  message "ERROR: bisect_timestamp.sh not found in $EXEC_DIR"
+  error "bisect_timestamp.sh not found in $EXEC_DIR"
   exit 1
 fi
 
-HAS_ARIA2C=0
+HAS_ARIA2C=false
 if command -v aria2c > /dev/null 2>&1; then
-  HAS_ARIA2C=1
+  HAS_ARIA2C=true
 fi
 
-if [[ $USE_TORRENT -eq 1 && $HAS_ARIA2C -eq 0 ]]; then
-  message "ERROR: aria2c is required for torrent downloads but is not installed"
+if [[ "$USE_TORRENT" == "true" && "$HAS_ARIA2C" == "false" ]]; then
+  error "aria2c is required for torrent downloads but is not installed"
   exit 1
 fi
 
-if [[ $USE_OSMIUM -eq 1 ]] && ! command -v osmium > /dev/null 2>&1; then
-  message "ERROR: osmium is required for .pbf imports but is not installed"
+if [[ "$USE_BUNZIP2" == "true" ]] && ! command -v bunzip2 > /dev/null 2>&1; then
+  error "bunzip2 is required for .bz2 imports but is not installed"
+  exit 1
+fi
+
+if [[ "$USE_OSMIUM" == "true" ]] && ! command -v osmium > /dev/null 2>&1; then
+  error "osmium is required for .pbf imports but is not installed"
+  exit 1
+fi
+
+if ! command -v curl > /dev/null 2>&1; then
+  error "curl is not available"
   exit 1
 fi
 
 if ! command -v md5sum > /dev/null 2>&1; then
-  message "ERROR: md5sum is not available"
+  error "md5sum is not available"
   exit 1
 fi
+
+# ============================================================================
+# STARTUP
+# ============================================================================
+
+message "-----------------------------------"
+message "Starting Import Process ($0)"
+message "-----------------------------------"
+message "OVERPASS_DB_DIR                    $DB_DIR"
+message "OVERPASS_DIFF_DIR                  $DIFF_DIR"
+message "IMPORT_OSM_DATA_SOURCE             $DATA_SOURCE"
+message "OVERPASS_DIFF_URL                  $REPLICATION_SOURCE"
+message "OVERPASS_META_MODE                 $META"
+message "IMPORT_OSM_COMPRESSION_METHOD      $COMPRESSION"
+message "OVERPASS_MIN_FREE_DISK_PERCENT     $MIN_FREE_DISK_PERCENT"
+message "-----------------------------------"
 
 # ============================================================================
 # SETUP
 # ============================================================================
 
+if "$EXEC_DIR/dispatcher" --show-dir > /dev/null 2>&1; then
+  error "Dispatcher is running. Stop all Overpass processes before importing."
+  exit 1
+fi
+
+# The import assumes an empty database. A glob that matches nothing stays
+# literal, so -e is false for it and for a missing directory.
+for FILE in "$DB_DIR"/*.bin "$DB_DIR"/*.map "$DB_DIR"/*.idx; do
+  if [[ -e "$FILE" ]]; then
+    error "Database directory $DB_DIR already contains database files (e.g., $FILE). Move or delete them before importing."
+    exit 1
+  fi
+done
+
 if ! mkdir -p "$DB_DIR"; then
-  message "ERROR: Failed to create or access database directory: $DB_DIR"
+  error "Failed to create or access database directory: $DB_DIR"
   exit 1
 fi
 
 if ! mkdir -p "$DIFF_DIR"; then
-  message "ERROR: Failed to create or access diff directory: $DIFF_DIR"
+  error "Failed to create or access diff directory: $DIFF_DIR"
   exit 1
 fi
 
@@ -235,18 +291,18 @@ fi
 # clone and planet file sizes as of 2026-05.  Uses the larger (conservative)
 # planet ratio for .bz2 in base/meta modes; switches to the history ratio for
 # attic mode.  The .pbf attic ratio is extrapolated from the pbf/bz2 compression
-# factor since no history.osm.pbf exists at time of writing.
+# factor since no history.osm.pbf was measured.
 FILE_SIZE=$(curl -sIL --max-time 30 "$FILE_URL" 2>/dev/null \
   | grep -i "^content-length:" | tail -1 | tr -d ' \r' | cut -d: -f2)
 
-if [[ -z "$FILE_SIZE" || ! "$FILE_SIZE" =~ ^[0-9]+$ ]]; then
+if [[ -z "$FILE_SIZE" || ! "$FILE_SIZE" =~ ^[1-9][0-9]*$ ]]; then
   message "WARNING: Unable to determine source file size; skipping disk space check"
-elif [[ $USE_OSMIUM -eq 0 && $USE_BUNZIP2 -eq 0 ]]; then
+elif [[ "$USE_OSMIUM" == "false" && "$USE_BUNZIP2" == "false" ]]; then
   message "WARNING: Cannot estimate disk space for .osm format; skipping disk space check"
 else
   # DB_RATIO is db_size / source_size as an integer percentage
   # (e.g. 315 = database will be approximately 3.15x the source file size)
-  if [[ $USE_OSMIUM -eq 1 ]]; then
+  if [[ "$USE_OSMIUM" == "true" ]]; then
     case "$META" in
       attic) DB_RATIO=509 ;;  # extrapolated: history.pbf → attic db
       yes)   DB_RATIO=422 ;;  # planet.pbf  → meta db
@@ -263,8 +319,8 @@ else
   # Threshold: space for source file + database, plus MIN_FREE_DISK_PERCENT headroom
   THRESHOLD=$(( FILE_SIZE * (100 + DB_RATIO) * (100 + MIN_FREE_DISK_PERCENT) / 100 / 100 ))
   FREE_BYTES=$(df --output=avail -B1 "$DB_DIR" | tail -1 | tr -d ' ')
-  if [[ $FREE_BYTES -lt $THRESHOLD ]]; then
-    message "ERROR: Insufficient free disk space on database filesystem: ${FREE_BYTES} bytes free (minimum: ${THRESHOLD} bytes)"
+  if (( FREE_BYTES < THRESHOLD )); then
+    error "Insufficient free disk space on database filesystem: ${FREE_BYTES} bytes free (minimum: ${THRESHOLD} bytes)"
     exit 1
   fi
 fi
@@ -277,12 +333,12 @@ message "Downloading $FILENAME ..."
 
 cd "$DB_DIR" || exit 1
 
-if [[ $USE_TORRENT -eq 1 ]]; then
+if [[ "$USE_TORRENT" == "true" ]]; then
   aria2c --allow-overwrite=true --seed-time=0 -o "$FILENAME" "$DATA_SOURCE" \
-    || { message "ERROR: Download failed"; exit 1; }
-elif [[ $HAS_ARIA2C -eq 1 ]]; then
+    || { error "Download failed"; exit 1; }
+elif [[ "$HAS_ARIA2C" == "true" ]]; then
   aria2c --allow-overwrite=true -x 16 -s 16 -o "$FILENAME" "$FILE_URL" \
-    || { message "ERROR: Download failed"; exit 1; }
+    || { error "Download failed"; exit 1; }
 else
   curl -f -S -L \
     --retry 10 \
@@ -291,7 +347,7 @@ else
     --speed-time 60 \
     -o "$FILENAME" \
     "$FILE_URL" \
-    || { message "ERROR: Download failed"; exit 1; }
+    || { error "Download failed"; exit 1; }
 fi
 
 message "Download complete"
@@ -315,20 +371,20 @@ CURL_STATUS=$?
 # MD5 VERIFICATION
 # ============================================================================
 
-if [[ $CURL_STATUS -ne 0 ]]; then
-  message "ERROR: Failed to download MD5 checksum from $MD5_URL (curl exit $CURL_STATUS)"
+if (( CURL_STATUS != 0 )); then
+  error "Failed to download MD5 checksum from $MD5_URL (curl exit $CURL_STATUS)"
   exit 1
-elif [[ "$HTTP_CODE" == 404 ]]; then
+elif [[ "$HTTP_CODE" == "404" ]]; then
   rm -f "$FILENAME.md5"
   message "WARNING: No MD5 checksum available for $FILENAME (HTTP 404); skipping verification"
-elif [[ "$HTTP_CODE" != 200 ]]; then
+elif [[ "$HTTP_CODE" != "200" ]]; then
   rm -f "$FILENAME.md5"
-  message "ERROR: Failed to download MD5 checksum from $MD5_URL (HTTP $HTTP_CODE)"
+  error "Failed to download MD5 checksum from $MD5_URL (HTTP $HTTP_CODE)"
   exit 1
 else
   message "Verifying MD5 checksum ..."
   if ! md5sum -c "${FILENAME}.md5"; then
-    message "ERROR: MD5 verification failed for $FILENAME"
+    error "MD5 verification failed for $FILENAME"
     exit 1
   fi
   message "Verified MD5 checksum"
@@ -346,15 +402,20 @@ esac
 
 message "Importing $FILENAME into database ..."
 
-if [[ $USE_BUNZIP2 -eq 1 ]]; then
+if [[ "$USE_BUNZIP2" == "true" ]]; then
   bunzip2 <"$DB_DIR/$FILENAME" \
     | "$EXEC_DIR/update_database" \
         --db-dir="$DB_DIR" \
         "$META_FLAG" \
         --compression-method="$COMPRESSION" \
         --map-compression-method="$COMPRESSION"
-elif [[ $USE_OSMIUM -eq 1 ]]; then
-  osmium cat -f osm "$DB_DIR/$FILENAME" \
+elif [[ "$USE_OSMIUM" == "true" ]]; then
+  if [[ "$META" == "attic" ]]; then
+    OSMIUM_FORMAT="osh"
+  else
+    OSMIUM_FORMAT="osm"
+  fi
+  osmium cat -f "$OSMIUM_FORMAT" "$DB_DIR/$FILENAME" \
     | "$EXEC_DIR/update_database" \
         --db-dir="$DB_DIR" \
         "$META_FLAG" \
@@ -370,22 +431,22 @@ else
 fi
 
 PIPE_STATUS=("${PIPESTATUS[@]}")
-if [[ $USE_BUNZIP2 -eq 1 || $USE_OSMIUM -eq 1 ]]; then
-  if [[ ${PIPE_STATUS[0]:-0} -ne 0 ]]; then
-    if [[ $USE_BUNZIP2 -eq 1 ]]; then
-      message "ERROR: bunzip2 failed (exit code ${PIPE_STATUS[0]})"
+if [[ "$USE_BUNZIP2" == "true" || "$USE_OSMIUM" == "true" ]]; then
+  if (( ${PIPE_STATUS[0]:-0} != 0 )); then
+    if [[ "$USE_BUNZIP2" == "true" ]]; then
+      error "bunzip2 failed (exit code ${PIPE_STATUS[0]})"
     else
-      message "ERROR: osmium failed (exit code ${PIPE_STATUS[0]})"
+      error "osmium failed (exit code ${PIPE_STATUS[0]})"
     fi
     exit 1
   fi
-  if [[ ${PIPE_STATUS[1]:-0} -ne 0 ]]; then
-    message "ERROR: update_database failed (exit code ${PIPE_STATUS[1]})"
+  if (( ${PIPE_STATUS[1]:-0} != 0 )); then
+    error "update_database failed (exit code ${PIPE_STATUS[1]})"
     exit 1
   fi
 else
-  if [[ ${PIPE_STATUS[0]:-0} -ne 0 ]]; then
-    message "ERROR: update_database failed (exit code ${PIPE_STATUS[0]})"
+  if (( ${PIPE_STATUS[0]:-0} != 0 )); then
+    error "update_database failed (exit code ${PIPE_STATUS[0]})"
     exit 1
   fi
 fi
@@ -402,8 +463,7 @@ if OUTPUT=$(OVERPASS_DB_DIR="$DB_DIR" "$EXEC_DIR/bisect_timestamp.sh" "$REPLICAT
   message "REPLICATE_ID=$OUTPUT"
   echo "$OUTPUT" > "$DB_DIR/replicate_id"
 else
-  message "ERROR: Unable to determine replicate_id:"
-  message "$OUTPUT"
+  error "Unable to determine replicate_id"
   exit 1
 fi
 

@@ -24,8 +24,8 @@
 #          in continuous batches with robust error handling
 # ============================================================================
 
-if [[ -z $3 ]]; then
-  cat << EOF
+usage() {
+  cat >&2 << EOF
 Usage: $0 diff_dir replicate_id --meta=(attic|yes|no)
 
   diff_dir        Directory containing downloaded .osc.gz files
@@ -39,6 +39,10 @@ Environment variables:
   APPLY_OSC_MAX_BATCH_MB           Maximum uncompressed size per batch in MB (default: 512)
   APPLY_OSC_MAX_BATCH_TIME         Maximum time span per batch in seconds (default: 86400)
 EOF
+}
+
+if [[ -z $3 ]]; then
+  usage
   exit 1
 fi
 
@@ -59,24 +63,28 @@ elif [[ $META_ARG == "--meta=yes" || $META_ARG == "--meta" ]]; then
 elif [[ $META_ARG == "--meta=no" ]]; then
   META=
 else
-  echo "ERROR: You must specify --meta=attic, --meta=yes, or --meta=no"
+  echo "ERROR: Invalid --meta argument '$META_ARG': must be --meta=attic, --meta=yes, or --meta=no" >&2
   exit 1
 fi
 
 # Batch configuration
-MAX_BATCH_MB=${APPLY_OSC_MAX_BATCH_MB:-512}       # Maximum uncompressed size per batch (MB)
-MAX_BATCH_TIME=${APPLY_OSC_MAX_BATCH_TIME:-86400} # Maximum time span per batch (1 day = 86400 seconds)
+MAX_BATCH_MB=${APPLY_OSC_MAX_BATCH_MB:-512}
+# The default of 86400 seconds is 1 day.
+MAX_BATCH_TIME=${APPLY_OSC_MAX_BATCH_TIME:-86400}
 
 # Disk space configuration
 MIN_FREE_DISK_PERCENT=${OVERPASS_MIN_FREE_DISK_PERCENT:-5}
 
 # Update configuration
-UPDATE_FREQUENCY=${OVERPASS_UPDATE_FREQUENCY:-60}        # Frequency of updates in seconds
-TRIM=$(( (UPDATE_FREQUENCY + 23) / 24 ))                 # Start polling this many seconds before expected update
+UPDATE_FREQUENCY=${OVERPASS_UPDATE_FREQUENCY:-60}
+# Start polling this many seconds before the expected update.
+TRIM=$(( (UPDATE_FREQUENCY + 23) / 24 ))
 
 # Child process tracking
-CHILD_PID=                                        # PID of running migrate_database or update_from_dir processes
-INOTIFY_PID=                                      # PID of running inotifywait process
+# The process ID of a running migrate_database or update_from_dir.
+CHILD_PID=
+# The process ID of a running inotifywait.
+INOTIFY_PID=
 
 # Get execution directory
 EXEC_DIR="$(dirname "$(realpath "$0")")"
@@ -85,19 +93,18 @@ EXEC_DIR="$(dirname "$(realpath "$0")")"
 REPLICATE_DIR="$(realpath "$REPLICATE_DIR")"
 
 # Get database directory
-DB_DIR=$("$EXEC_DIR"/dispatcher --show-dir)
+DB_DIR=$("$EXEC_DIR"/dispatcher --show-dir) || { echo "ERROR: dispatcher --show-dir failed" >&2; exit 1; }
 DB_DIR="$(realpath "$DB_DIR")"
 
 if [[ ! -d "$DB_DIR" ]]; then
-  echo "ERROR: Database directory '$DB_DIR' does not exist"
+  echo "ERROR: Database directory '$DB_DIR' does not exist" >&2
   exit 1
 fi
 
 # Check for buggy date implementation
-DATE_CHECK=$(date -d "2026-01-31T20:00:30Z" +%s 2>/dev/null)
-if [[ "$?" -ne 0 || "$DATE_CHECK" -ne 1769889630 ]]; then
-  echo "ERROR: The 'date' command on this system cannot parse ISO-8601 timestamps (e.g., 2026-01-31T20:00:30Z) used in OSM data."
-  echo "Update your system packages, install GNU date, or use the Docker container instead."
+if ! DATE_CHECK=$(date -d "2026-01-31T20:00:30Z" +%s 2>/dev/null) || (( DATE_CHECK != 1769889630 )); then
+  echo "ERROR: The 'date' command on this system cannot parse ISO-8601 timestamps (e.g., 2026-01-31T20:00:30Z) used in OSM data." >&2
+  echo "Update your system packages, install GNU date, or use the Docker container instead." >&2
   exit 1
 fi
 
@@ -109,7 +116,7 @@ LOG_FILE="$DB_DIR/apply_osc_to_db.log"
 
 # PID file
 PID_FILE="$DB_DIR/apply_osc.pid"
-echo "$$" > "$PID_FILE" || { echo "ERROR: Unable to write PID file: $PID_FILE"; exit 1; }
+echo "$$" > "$PID_FILE" || { echo "ERROR: Unable to write PID file: $PID_FILE" >&2; exit 1; }
 
 # Working directory for decompressed files (created in main execution section)
 WORK_DIR=
@@ -119,14 +126,14 @@ USE_INOTIFYWAIT=false
 if command -v inotifywait > /dev/null 2>&1; then
   USE_INOTIFYWAIT=true
 fi
-INOTIFY_WATCHDOG_SLACK=30  # seconds beyond --timeout before declaring inotifywait unreliable
+# Seconds beyond --timeout before the script declares inotifywait unreliable.
+INOTIFY_WATCHDOG_SLACK=30
 
 # ============================================================================
 # CLEANUP
 # ============================================================================
 
-die()
-{
+die() {
   if [[ -n "$WORK_DIR" ]]; then
     rm -rf "$WORK_DIR" 2>/dev/null || true
   fi
@@ -138,22 +145,17 @@ die()
 # LOGGING
 # ============================================================================
 
-IN_TERMINAL="false"
-[ -t 1 ] && IN_TERMINAL="true"
-
-log_message()
-{
-  if [[ "$IN_TERMINAL" == "true" ]]; then
+log_message() {
+  if [[ -t 1 ]]; then
     echo "$(date -u '+%F %T'): $1" | tee -a "$LOG_FILE"
   else
     echo "$(date -u '+%F %T'): $1" >> "$LOG_FILE"
   fi
 }
 
-log_error()
-{
-  if [[ "$IN_TERMINAL" == "true" ]]; then
-    echo "$(date -u '+%F %T'): ERROR: $1" | tee -a "$LOG_FILE"
+log_error() {
+  if [[ -t 2 ]]; then
+    echo "$(date -u '+%F %T'): ERROR: $1" | tee -a "$LOG_FILE" >&2
   else
     echo "$(date -u '+%F %T'): ERROR: $1" >> "$LOG_FILE"
   fi
@@ -163,30 +165,29 @@ log_error()
 # GLOBAL VALIDATION
 # ============================================================================
 
-verify_globals()
-{
+verify_globals() {
   local MESSAGE
 
   if [[ ! "$UPDATE_FREQUENCY" =~ ^[1-9][0-9]*$ ]]; then
-    MESSAGE="Invalid OVERPASS_UPDATE_FREQUENCY: $UPDATE_FREQUENCY (must be a positive integer)"
+    MESSAGE="OVERPASS_UPDATE_FREQUENCY must be a positive integer, got: '$UPDATE_FREQUENCY'"
     log_error "$MESSAGE"
     exit 1
   fi
 
   if [[ ! "$MAX_BATCH_MB" =~ ^[1-9][0-9]*$ ]]; then
-    MESSAGE="Invalid APPLY_OSC_MAX_BATCH_MB: $MAX_BATCH_MB (must be a positive integer)"
+    MESSAGE="APPLY_OSC_MAX_BATCH_MB must be a positive integer, got: '$MAX_BATCH_MB'"
     log_error "$MESSAGE"
     exit 1
   fi
 
   if [[ ! "$MAX_BATCH_TIME" =~ ^[1-9][0-9]*$ ]]; then
-    MESSAGE="Invalid APPLY_OSC_MAX_BATCH_TIME: $MAX_BATCH_TIME (must be a positive integer)"
+    MESSAGE="APPLY_OSC_MAX_BATCH_TIME must be a positive integer, got: '$MAX_BATCH_TIME'"
     log_error "$MESSAGE"
     exit 1
   fi
 
-  if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^[0-9]+$ || $MIN_FREE_DISK_PERCENT -ge 100 ]]; then
-    MESSAGE="Invalid OVERPASS_MIN_FREE_DISK_PERCENT: $MIN_FREE_DISK_PERCENT (must be an integer from 0 to 99)"
+  if [[ ! "$MIN_FREE_DISK_PERCENT" =~ ^(0|[1-9][0-9]*)$ ]] || (( MIN_FREE_DISK_PERCENT >= 100 )); then
+    MESSAGE="OVERPASS_MIN_FREE_DISK_PERCENT must be an integer from 0 to 99, got: '$MIN_FREE_DISK_PERCENT'"
     log_error "$MESSAGE"
     exit 1
   fi
@@ -196,41 +197,60 @@ verify_globals()
 # DATABASE STATE DETECTION
 # ============================================================================
 
-# Detect the meta mode of the database by checking for characteristic files
-# Returns: "no", "yes", or "attic" via stdout
-# Returns 1 if base files are missing (database not initialized)
-detect_database_meta_state()
-{
-  # Check for attic files (most specific check first)
-  if [[ -f "$DB_DIR/nodes_attic.bin" || -f "$DB_DIR/node_changelog.bin" || -f "$DB_DIR/ways_attic.bin" ]]; then
-    echo "attic"
-    return 0
+# Print the meta mode of the database in directory $1: no, yes or attic.
+# Return 1 and print nothing if nodes.bin, ways.bin or relations.bin is
+# missing. Return 2 if $1 is not a directory.
+detect_database_meta_state() {
+  local DIR="$1"
+  local TRUNK
+
+  if [[ ! -d "$DIR" ]]; then
+    log_error "detect_database_meta_state: not a directory: '$DIR'"
+    return 2
   fi
 
-  # Check for meta files
-  if [[ -f "$DB_DIR/nodes_meta.bin" || -f "$DB_DIR/ways_meta.bin" || -f "$DB_DIR/user_data.bin" ]]; then
-    echo "yes"
-    return 0
-  fi
+  for TRUNK in nodes ways relations; do
+    [[ -f "$DIR/$TRUNK.bin" ]] || return 1
+  done
 
-  # No meta or attic files found - verify base files exist
-  if [[ ! -f "$DB_DIR/nodes.bin" || ! -f "$DB_DIR/ways.bin" || ! -f "$DB_DIR/relations.bin" ]]; then
-    return 1
-  fi
+  local ATTIC_TRUNKS=(
+    nodes_attic nodes_attic_undeleted node_attic_indexes
+    node_tags_local_attic node_tags_global_attic node_frequent_tags_attic
+    nodes_meta_attic node_changelog
+    ways_attic ways_attic_undeleted way_attic_indexes
+    way_tags_local_attic way_tags_global_attic way_frequent_tags_attic
+    ways_meta_attic way_changelog
+    relations_attic relations_attic_undeleted relation_attic_indexes
+    relation_tags_local_attic relation_tags_global_attic
+    relation_frequent_tags_attic relations_meta_attic relation_changelog
+  )
+  local META_TRUNKS=(
+    user_data user_indices nodes_meta ways_meta relations_meta
+  )
 
+  for TRUNK in "${ATTIC_TRUNKS[@]}"; do
+    if [[ -f "$DIR/$TRUNK.bin" ]]; then
+      echo "attic"
+      return 0
+    fi
+  done
+  for TRUNK in "${META_TRUNKS[@]}"; do
+    if [[ -f "$DIR/$TRUNK.bin" ]]; then
+      echo "yes"
+      return 0
+    fi
+  done
   echo "no"
-  return 0
 }
 
 # Validate that user-specified meta mode matches database state
-validate_meta_mode()
-{
+validate_meta_mode() {
   # Extract the mode from the argument
   local USER_MODE="${META_ARG#--meta=}"
 
   # Detect actual database state
   local DB_STATE
-  if ! DB_STATE=$(detect_database_meta_state); then
+  if ! DB_STATE=$(detect_database_meta_state "$DB_DIR"); then
     log_message "WARNING: Database directory does not contain required base files (nodes.bin, ways.bin, relations.bin)"
     log_message "The database may not be properly initialized"
     return 0
@@ -247,8 +267,7 @@ validate_meta_mode()
 # STATE MANAGEMENT
 # ============================================================================
 
-read_current_state()
-{
+read_current_state() {
   if [[ -f "$STATE_FILE" && -s "$STATE_FILE" ]]; then
     cat "$STATE_FILE"
     return 0
@@ -257,8 +276,7 @@ read_current_state()
   fi
 }
 
-update_state()
-{
+update_state() {
   local NEW_ID=$1
   if ! {  echo "$NEW_ID" > "$STATE_FILE.tmp"; }; then
     log_error "Failed to write new state to temporary file"
@@ -274,23 +292,18 @@ update_state()
 # PATH CONVERSION
 # ============================================================================
 
-get_replicate_path()
-{
-  local ID=$1
-  printf -v DIGIT3 %03u $((ID % 1000))
-  local ARG=$((ID / 1000))
-  printf -v DIGIT2 %03u $((ARG % 1000))
-  ARG=$((ARG / 1000))
-  printf -v DIGIT1 %03u $ARG
-  REPLICATE_PATH="$DIGIT1/$DIGIT2/$DIGIT3"
+get_replicate_path() {
+  printf '%03u/%03u/%03u' \
+    $(( $1 / 1000000 )) \
+    $(( ($1 / 1000) % 1000 )) \
+    $(( $1 % 1000 ))
 }
 
 # ============================================================================
 # FILE VERIFICATION
 # ============================================================================
 
-verify_file()
-{
+verify_file() {
   local FILE="$1"
   local TYPE="$2"
   
@@ -319,8 +332,7 @@ verify_file()
 # ============================================================================
 
 # Helper function to extract timestamp from state file and convert to epoch seconds
-get_timestamp_epoch()
-{
+get_timestamp_epoch() {
   local STATE_FILE_PATH="$1"
 
   if [[ ! -f "$STATE_FILE_PATH" ]]; then
@@ -345,8 +357,7 @@ get_timestamp_epoch()
   return $?
 }
 
-collect_batch()
-{
+collect_batch() {
   local START=$1
   local ID=$((START + 1))
 
@@ -358,7 +369,7 @@ collect_batch()
 
   # Find contiguous downloaded files until size or time limit reached
   while true; do
-    get_replicate_path $ID
+    REPLICATE_PATH=$(get_replicate_path "$ID")
 
     local OSC_FILE="$REPLICATE_DIR/$REPLICATE_PATH.osc.gz"
     local STATE_FILE_LOCAL="$REPLICATE_DIR/$REPLICATE_PATH.state.txt"
@@ -381,13 +392,13 @@ collect_batch()
     # Get uncompressed size of this file
     local UNCOMPRESSED_SIZE
     UNCOMPRESSED_SIZE=$(gunzip -l "$OSC_FILE" 2>/dev/null | tail -1 | awk '{print $2}')
-    if [[ -z "$UNCOMPRESSED_SIZE" || "$UNCOMPRESSED_SIZE" -le 0 ]]; then
+    if [[ -z "$UNCOMPRESSED_SIZE" ]] || (( UNCOMPRESSED_SIZE <= 0 )); then
       log_error "Cannot determine uncompressed size of $OSC_FILE"
       break
     fi
 
     # Check size limit: is the current batch already at or over the limit?
-    if [[ $BATCH_SIZE_BYTES -gt $MAX_BATCH_SIZE_BYTES ]]; then
+    if (( BATCH_SIZE_BYTES > MAX_BATCH_SIZE_BYTES )); then
       break
     fi
 
@@ -395,8 +406,7 @@ collect_batch()
 
     # Get timestamp for this file
     local FILE_TIMESTAMP_EPOCH
-    FILE_TIMESTAMP_EPOCH=$(get_timestamp_epoch "$STATE_FILE_LOCAL")
-    if [[ $? -ne 0 || -z "$FILE_TIMESTAMP_EPOCH" ]]; then
+    if ! FILE_TIMESTAMP_EPOCH=$(get_timestamp_epoch "$STATE_FILE_LOCAL") || [[ -z "$FILE_TIMESTAMP_EPOCH" ]]; then
       log_error "Cannot extract timestamp from $STATE_FILE_LOCAL"
       break
     fi
@@ -408,22 +418,22 @@ collect_batch()
 
     # Check time limit: would adding this file exceed the time span?
     local TIME_SPAN=$((FILE_TIMESTAMP_EPOCH - BATCH_START_TIMESTAMP))
-    if [[ $TIME_SPAN -ge MAX_BATCH_TIME ]]; then
+    if (( TIME_SPAN >= MAX_BATCH_TIME )); then
       break
     fi
 
     # File passes all checks - add it to the batch
-    BATCH_END=$ID
+    BATCH_END="$ID"
     BATCH_SIZE_BYTES=$NEW_BATCH_SIZE
-    ID=$((ID + 1))
+    (( ++ID ))
   done
 
-  if [[ $BATCH_END -le $START ]]; then
+  if (( BATCH_END <= START )); then
     return 1
   fi
 
   local COUNT=$((BATCH_END - START))
-  if [[ $COUNT -eq 1 ]]; then
+  if (( COUNT == 1 )); then
     log_message "Collected one file: $BATCH_END"
   else
     log_message "Collected batch: $START to $BATCH_END ($COUNT files)"
@@ -435,8 +445,7 @@ collect_batch()
 # BATCH PREPARATION
 # ============================================================================
 
-prepare_batch()
-{
+prepare_batch() {
   local START=$1
   local END=$2
   local COUNT=$((END - START))
@@ -447,14 +456,14 @@ prepare_batch()
     return 1
   fi
 
-  if [[ $COUNT -eq 1 ]]; then
+  if (( COUNT == 1 )); then
     log_message "Decompressing file: $END"
   else
     log_message "Decompressing batch: $START to $END ($COUNT files)"
   fi
 
   for (( ID=START+1; ID<=END; ID++ )); do
-    get_replicate_path "$ID"
+    REPLICATE_PATH=$(get_replicate_path "$ID")
 
     local OSC_GZ="$REPLICATE_DIR/$REPLICATE_PATH.osc.gz"
 
@@ -478,21 +487,20 @@ prepare_batch()
 # TIMESTAMP EXTRACTION
 # ============================================================================
 
-get_timestamp()
-{
+get_timestamp() {
   local ID=$1
-  get_replicate_path "$ID"
+  REPLICATE_PATH=$(get_replicate_path "$ID")
 
   local STATE_FILE_LOCAL="$REPLICATE_DIR/$REPLICATE_PATH.state.txt"
 
   # read the local state file carefully, as it may not be fully written yet
   local TIMESTAMP_LINE=""
   local WAIT_COUNT=0
-  while [[ -z "$TIMESTAMP_LINE" && $WAIT_COUNT -lt 10 ]]; do
+  while [[ -z "$TIMESTAMP_LINE" ]] && (( WAIT_COUNT < 10 )); do
     TIMESTAMP_LINE=$(grep "^timestamp" <"$STATE_FILE_LOCAL" 2>/dev/null)
     if [[ -z "$TIMESTAMP_LINE" ]]; then
       sleep_with_interrupts 1
-      WAIT_COUNT=$((WAIT_COUNT + 1))
+      (( ++WAIT_COUNT ))
     fi
   done
 
@@ -509,59 +517,48 @@ get_timestamp()
 # BATCH APPLICATION
 # ============================================================================
 
-apply_batch()
-{
+apply_batch() {
   local OSC_DIR="$1"
 
   log_message "Applying batch to database (version: ${DATA_VERSION//\\/})"
 
-  if ! cd "$EXEC_DIR"; then
-    log_error "Unable to cd to execution directory"
-    die 1
-  fi
-
-  local SUCCESS=0
+  local SUCCESS=false
   local RETRY_COUNT=0
   local MAX_RETRIES=5
 
-  while [[ $SUCCESS -eq 0 && $RETRY_COUNT -lt $MAX_RETRIES ]]; do
-    ./update_from_dir --osc-dir="$OSC_DIR" --version="$DATA_VERSION" ${META:+"$META"} --flush-size=0 &
+  while [[ "$SUCCESS" == "false" ]] && (( RETRY_COUNT < MAX_RETRIES )); do
+    "$EXEC_DIR/update_from_dir" --osc-dir="$OSC_DIR" --version="$DATA_VERSION" ${META:+"$META"} --flush-size=0 &
     CHILD_PID="$!"
     wait "$CHILD_PID"
     local EXIT_CODE=$?
     CHILD_PID=
 
-    if [[ $EXIT_CODE -eq 0 ]]; then
-      SUCCESS=1
-    elif [[ $EXIT_CODE -eq 3 ]]; then
+    if (( EXIT_CODE == 0 )); then
+      SUCCESS=true
+    elif (( EXIT_CODE == 3 )); then
       log_error "update_from_dir failed due to context error (exit code: $EXIT_CODE)"
       log_message "Resolve the problem with the dispatcher before retrying"
-      cd - >/dev/null || true
       log_error "Dispatcher failure, cannot proceed"
       die 1
-    elif [[ $EXIT_CODE -eq 15 ]]; then
+    elif (( EXIT_CODE == 15 )); then
       log_message "Received SIGTERM in update_from_dir, shutting down gracefully"
-      cd - >/dev/null || true
       shutdown 143
-    elif [[ $EXIT_CODE -eq 126 || $EXIT_CODE -eq 127 ]]; then
+    elif (( EXIT_CODE == 126 || EXIT_CODE == 127 )); then
       # Unrecoverable errors: command not executable (126) or not found (127)
       log_error "Unable to run update_from_dir (exit code: $EXIT_CODE)"
-      cd - >/dev/null || true
       log_error "update_from_dir is not available or not executable"
       die 1
-    elif [[ $EXIT_CODE -eq 134 ]]; then
+    elif (( EXIT_CODE == 134 )); then
       log_error "Received SIGABRT (exit code: $EXIT_CODE) from update_from_dir, shutting down"
       log_error "Database may be corrupt; verify or restore from backup before resuming updates"
-      cd - >/dev/null || true
       shutdown $EXIT_CODE
-    elif [[ $EXIT_CODE -ge 128 && $EXIT_CODE -le 165 ]]; then
+    elif (( EXIT_CODE >= 128 && EXIT_CODE <= 165 )); then
       # Signal-based exits: process was killed/crashed (128+N where N is signal number)
       log_error "update_from_dir terminated by signal (exit code: $EXIT_CODE), cleaning up..."
-      cd - >/dev/null || true
       shutdown $EXIT_CODE
     else
-      RETRY_COUNT=$((RETRY_COUNT + 1))
-      if [[ $RETRY_COUNT -lt $MAX_RETRIES ]]; then
+      (( ++RETRY_COUNT ))
+      if (( RETRY_COUNT < MAX_RETRIES )); then
         log_error "update_from_dir failed (exit code: $EXIT_CODE), attempt $((RETRY_COUNT + 1))/$MAX_RETRIES, retrying..."
         sleep_with_interrupts "$UPDATE_FREQUENCY"
       else
@@ -570,12 +567,7 @@ apply_batch()
     fi
   done
 
-  if ! cd - >/dev/null; then
-    log_error "Unable to cd back to previous directory"
-    die 1
-  fi
-
-  if [[ $SUCCESS -eq 0 ]]; then
+  if [[ "$SUCCESS" == "false" ]]; then
     log_error "Failed to apply batch after $MAX_RETRIES attempts"
     return 1
   fi
@@ -587,8 +579,7 @@ apply_batch()
 # SLEEPING
 # ============================================================================
 
-sleep_with_interrupts()
-{
+sleep_with_interrupts() {
   sleep "$1" &
   wait $!
 }
@@ -597,8 +588,7 @@ sleep_with_interrupts()
 # BATCH WAITING
 # ============================================================================
 
-wait_for_batch()
-{
+wait_for_batch() {
   local NOW FETCH_MTIME SLEEP_TARGET SLEEP_TIME LOG_INTERVAL ELAPSED INOTIFY_EXIT CURRENT_MTIME
 
   LOG_INTERVAL=$(( UPDATE_FREQUENCY / 6 ))
@@ -610,7 +600,7 @@ wait_for_batch()
   SLEEP_TIME=$(( SLEEP_TARGET - NOW ))
 
   # Phase 1: initial sleep before update window opens
-  if [[ $SLEEP_TIME -gt 0 ]]; then
+  if (( SLEEP_TIME > 0 )); then
     log_message "Next batch expected in $SLEEP_TIME seconds at $(date -d "@$SLEEP_TARGET" -u '+%F %T')"
     if [[ "$USE_INOTIFYWAIT" == "true" ]]; then
       timeout "$((SLEEP_TIME + INOTIFY_WATCHDOG_SLACK))" \
@@ -629,10 +619,10 @@ wait_for_batch()
         wait "$INOTIFY_PID"
         INOTIFY_EXIT=$?
         INOTIFY_PID=
-        if [[ $INOTIFY_EXIT -eq 1 ]]; then
+        if (( INOTIFY_EXIT == 1 )); then
           log_error "inotifywait failed (exit $INOTIFY_EXIT), falling back to timed polling"
           USE_INOTIFYWAIT=false
-        elif [[ $INOTIFY_EXIT -eq 124 ]]; then
+        elif (( INOTIFY_EXIT == 124 )); then
           # See https://github.com/inotify-tools/inotify-tools/issues/243
           log_message "WARNING: Watchdog ended wait period because inotifywait --timeout did not work"
         fi
@@ -647,11 +637,11 @@ wait_for_batch()
   [[ -z "$POLL_START" ]] && POLL_START=$NOW
   ELAPSED=$(( NOW - POLL_START ))
 
-  if [[ $ELAPSED -ge $((UPDATE_FREQUENCY * 2)) ]]; then
+  if (( ELAPSED >= UPDATE_FREQUENCY * 2 )); then
     log_message "No new batch after ${ELAPSED}s, is fetch_osc.sh running?"
-  elif [[ $ELAPSED -ge $UPDATE_FREQUENCY ]]; then
+  elif (( ELAPSED >= UPDATE_FREQUENCY )); then
     log_message "Next batch is overdue (${ELAPSED}s)"
-  elif [[ $ELAPSED -eq 0 ]]; then
+  elif (( ELAPSED == 0 )); then
     log_message "Waiting for next batch"
   else
     log_message "Still waiting for next batch (${ELAPSED}s)"
@@ -674,10 +664,10 @@ wait_for_batch()
       wait "$INOTIFY_PID"
       INOTIFY_EXIT=$?
       INOTIFY_PID=
-      if [[ $INOTIFY_EXIT -eq 1 ]]; then
+      if (( INOTIFY_EXIT == 1 )); then
         log_error "inotifywait failed (exit $INOTIFY_EXIT), falling back to timed polling"
         USE_INOTIFYWAIT=false
-      elif [[ $INOTIFY_EXIT -eq 124 ]]; then
+      elif (( INOTIFY_EXIT == 124 )); then
         # See https://github.com/inotify-tools/inotify-tools/issues/243
         log_message "WARNING: Watchdog ended wait period because inotifywait --timeout did not work"
       fi
@@ -692,7 +682,7 @@ wait_for_batch()
       if [[ "$CURRENT_MTIME" != "$FETCH_MTIME" ]]; then
         break
       fi
-      if [[ $(( $(date +%s) - PHASE2_START )) -ge $LOG_INTERVAL ]]; then
+      if (( $(date +%s) - PHASE2_START >= LOG_INTERVAL )); then
         break
       fi
       sleep_with_interrupts "$POLL_INTERVAL"
@@ -704,12 +694,11 @@ wait_for_batch()
 # DISK SPACE CHECK
 # ============================================================================
 
-check_db_disk_space()
-{
+check_db_disk_space() {
   local USED_PCT FREE_PCT
   USED_PCT=$(df --output=pcent "$DB_DIR" | tail -1 | tr -d ' %')
   FREE_PCT=$(( 100 - USED_PCT ))
-  if [[ $FREE_PCT -lt $MIN_FREE_DISK_PERCENT ]]; then
+  if (( FREE_PCT < MIN_FREE_DISK_PERCENT )); then
     log_error "Insufficient free disk space on database filesystem: ${FREE_PCT}% free (minimum: ${MIN_FREE_DISK_PERCENT}%)"
     die 1
   fi
@@ -719,8 +708,7 @@ check_db_disk_space()
 # SIGNAL HANDLERS
 # ============================================================================
 
-shutdown()
-{
+shutdown() {
   local EXIT_CODE=$1
   log_message "Shutdown signal received, cleaning up..."
 
@@ -782,14 +770,14 @@ if [[ "$START_ID" == "auto" ]]; then
     log_error "Use an explicit replicate ID to specify the starting point"
     die 1
   fi
-  if [[ $CURRENT_ID -lt 0 ]]; then
+  if (( CURRENT_ID < 0 )); then
     log_error "Current replicate ID in database is invalid: $CURRENT_ID"
     die 1
   fi
   log_message "Auto mode: resuming from $CURRENT_ID"
 else
   CURRENT_ID=$START_ID
-  if [[ $CURRENT_ID -lt 0 ]]; then
+  if (( CURRENT_ID < 0 )); then
     log_error "Specified start replicate ID is invalid: $CURRENT_ID"
     die 1
   fi
@@ -806,21 +794,13 @@ validate_meta_mode
 
 # Run database migration
 log_message "Running database migration"
-if ! cd "$EXEC_DIR"; then
-  log_error "Unable to cd to execution directory"
-  die 1
-fi
-./migrate_database --migrate &
+"$EXEC_DIR/migrate_database" --migrate &
 CHILD_PID=$!
 wait "$CHILD_PID"
 EXIT_CODE=$?
 CHILD_PID=
-if [[ $EXIT_CODE -ne 0 ]]; then
+if (( EXIT_CODE != 0 )); then
   log_error "Database migration failed"
-  die 1
-fi
-if ! cd - >/dev/null; then
-  log_error "Unable to cd back to previous directory"
   die 1
 fi
 
